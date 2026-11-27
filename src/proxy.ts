@@ -7,18 +7,37 @@ const protectedRoutes = [
   '/api/tasks',
   '/api/quotes',
   '/api/embeddings',
+  '/api/data',
 ];
 
 // Public routes that don't require authentication
 const publicRoutes = [
   '/auth/login',
   '/auth/register',
+  '/auth/forgot-password',
+  '/auth/reset-password',
   '/api/auth',
   '/api/share/', // Share API endpoints - public
   '/s/', // Share links remain public
 ];
 
-
+/**
+ * Optimistically inspects incoming cookies for a valid session token format.
+ * Checks '__Host-ff_session' (production RFC 6265bis) and 'ff_session' (development).
+ * Valid tokens must have length >= 32 characters.
+ * Non-blocking: 0 external network requests from Edge runtime.
+ */
+function hasValidSessionCookie(request: NextRequest): boolean {
+  const hostCookie = request.cookies.get('__Host-ff_session')?.value;
+  if (hostCookie && hostCookie.trim().length >= 32) {
+    return true;
+  }
+  const devCookie = request.cookies.get('ff_session')?.value;
+  if (devCookie && devCookie.trim().length >= 32) {
+    return true;
+  }
+  return false;
+}
 
 export async function proxy(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
@@ -42,40 +61,15 @@ export async function proxy(request: NextRequest) {
     return NextResponse.next();
   }
 
-  const { createServerClient, parseCookieHeader } = await import('@supabase/ssr');
+  const isAuthenticated = hasValidSessionCookie(request);
 
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        getAll() {
-          return request.cookies.getAll()
-        },
-        setAll(cookiesToSet) {
-          cookiesToSet.forEach(({ name, value, options }) => request.cookies.set(name, value))
-          // Note: Middleware cannot set cookies on the request for the *current* render effectively for server components downstream
-          // without creating a response, but for auth check here it works.
-          // To persist, we usually need to copy these to the response.
-          // But strict auth blocking happens *before* response.
-          // For Supabase generic middleware:
-          cookiesToSet.forEach(({ name, value, options }) => {
-            // This is purely for the internal supabase client to know about the cookies during this request
-            // if we were doing more than just getUser.
-          })
-        },
-      },
-    }
-  );
-
-  // Refresh session if expired - required for Server Components
-  // https://supabase.com/docs/guides/auth/server-side/nextjs
-  const { data: { user } } = await supabase.auth.getUser();
-
-  // Protect routes
+  // Protect sensitive routes
   if (protectedRoutes.some(route => pathname.startsWith(route))) {
-    if (!user) {
-
+    if (!isAuthenticated) {
+      // For API routes, return 401 JSON instead of redirecting to HTML login page
+      if (pathname.startsWith('/api/')) {
+        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      }
 
       const url = request.nextUrl.clone();
       url.pathname = '/auth/login';
@@ -84,10 +78,8 @@ export async function proxy(request: NextRequest) {
     }
   }
 
-  // Optional: Redirect to dashboard if logged in and visiting login/register
-  // Optional: Redirect to dashboard if logged in and visiting login/register
-  // Note: We no longer redirect from '/' so authenticated users can see the landing page
-  if (user && (pathname === '/auth/login' || pathname === '/auth/register')) {
+  // Redirect authenticated users away from login/register to dashboard
+  if (isAuthenticated && (pathname === '/auth/login' || pathname === '/auth/register')) {
     const url = request.nextUrl.clone();
     url.pathname = '/dashboard';
     return NextResponse.redirect(url);
@@ -99,7 +91,7 @@ export async function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     /*
-     * Match all request paths except for the ones starting with:
+     * Match all request paths except for:
      * - api/auth (auth API routes)
      * - api/share (share API routes - public)
      * - s/ (share pages - public)

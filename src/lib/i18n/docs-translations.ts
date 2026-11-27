@@ -983,28 +983,28 @@ export const docsTranslations = {
                 ],
 
                 calculationTitle: "How Costs Are Calculated",
-                calculationDesc: "The system divides costs into daily amounts, then multiplies by the days in your selected period.",
+                calculationDesc: "The system prorates each cost proportionally to the actual calendar days in each month, so full months and full years match exact billing amounts.",
                 calculationExample: {
                     title: "Example",
-                    desc: "You pay $300/month for rent. For a 15-day report: $300 ÷ 30 days × 15 days = $150"
+                    desc: "You pay $300/month for rent. A full month is always $300. For a 15-day period in a 30-day month: $300 × (15 ÷ 30) = $150"
                 },
 
                 onetimeTitle: "Spreading One-time Costs",
-                onetimeDesc: "For big purchases, set an End Date to spread the cost over time:",
+                onetimeDesc: "For big purchases, turn on 'Spread cost evenly over time' and set an End Date:",
                 onetimeExample: {
                     title: "Example",
                     desc: "Laptop costs $1,500, used for 3 years. Monthly cost: $1,500 ÷ 36 months ≈ $42/month"
                 },
 
-                continuousTitle: "Ongoing Costs",
-                continuousDesc: "Leave End Date empty for costs that continue indefinitely. Mark as 'Inactive' when you stop paying.",
+                continuousTitle: "Stopping vs. Disabling Costs",
+                continuousDesc: "Leave End Date empty for ongoing costs. Use 'Stop today' (sets End Date to today) when you cancel a subscription so past reports stay intact; turn Active off only to exclude a cost completely.",
 
                 tipsTitle: "Tips",
                 tips: [
                     "Always set the correct start date",
-                    "For equipment, set an end date matching its lifespan",
-                    "Mark costs as 'Inactive' instead of deleting them",
-                    "Check the Fixed Costs Summary to review averages"
+                    "For equipment, enable spreading and set an end date matching its lifespan",
+                    "Use 'Stop today' instead of deleting or disabling to preserve past financial history",
+                    "Check the Fixed Costs Summary to review current monthly & yearly run-rate"
                 ]
             }
         }
@@ -1788,28 +1788,28 @@ export const docsTranslations = {
                 ],
 
                 calculationTitle: "Cách Tính Chi Phí",
-                calculationDesc: "Hệ thống chia chi phí theo ngày, sau đó nhân với số ngày trong khoảng thời gian bạn chọn.",
+                calculationDesc: "Hệ thống phân bổ chi phí theo tỷ lệ ngày thực tế của từng tháng lịch, đảm bảo tròn 100% khi xem trọn tháng hoặc trọn năm.",
                 calculationExample: {
                     title: "Ví dụ",
-                    desc: "Tiền thuê 3 triệu/tháng. Xem báo cáo 15 ngày: 3,000,000 ÷ 30 ngày × 15 ngày = 1,500,000₫"
+                    desc: "Tiền thuê 3 triệu/tháng. Xem trọn tháng luôn là 3,000,000₫. Xem 15 ngày trong tháng 30 ngày: 3,000,000 × (15 ÷ 30) = 1,500,000₫"
                 },
 
                 onetimeTitle: "Chia Đều Chi Phí Một Lần",
-                onetimeDesc: "Với các khoản mua lớn, đặt Ngày kết thúc để chia đều chi phí:",
+                onetimeDesc: "Với các khoản mua lớn, bật tùy chọn 'Chia đều chi phí theo thời gian' và chọn Ngày kết thúc:",
                 onetimeExample: {
                     title: "Ví dụ",
                     desc: "Laptop 30 triệu, dùng 3 năm. Chi phí hàng tháng: 30,000,000 ÷ 36 tháng ≈ 833,000₫/tháng"
                 },
 
-                continuousTitle: "Chi Phí Liên Tục",
-                continuousDesc: "Để trống Ngày kết thúc cho chi phí tiếp diễn vô thời hạn. Đánh dấu 'Ngưng' khi dừng thanh toán.",
+                continuousTitle: "Dừng Chi Phí vs. Tắt Hoàn Toàn",
+                continuousDesc: "Để trống Ngày kết thúc cho chi phí lặp vô thời hạn. Khi hủy gói từ hôm nay, hãy bấm 'Dừng từ hôm nay' để giữ nguyên lịch sử các tháng trước; chỉ tắt nút Hoạt động khi muốn loại bỏ khoản chi khỏi toàn bộ báo cáo.",
 
                 tipsTitle: "Mẹo Sử Dụng",
                 tips: [
                     "Luôn đặt đúng ngày bắt đầu",
-                    "Với thiết bị, đặt ngày kết thúc bằng thời gian sử dụng",
-                    "Đánh dấu 'Ngưng' thay vì xóa chi phí",
-                    "Kiểm tra Tổng hợp Chi Phí để xem trung bình"
+                    "Với thiết bị, bật chia đều và chọn ngày kết thúc theo thời gian sử dụng",
+                    "Dùng 'Dừng từ hôm nay' thay vì xóa hoặc tắt để giữ nguyên lịch sử báo cáo cũ",
+                    "Theo dõi Mức chi hiện tại / Tháng để kiểm soát chi phí vận hành thực tế"
                 ]
             }
         },

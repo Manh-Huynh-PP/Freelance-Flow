@@ -1,0 +1,8 @@
+name = "freelance-flow-d1-gateway"
+main = "index.js"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "freelance-flow-db"
+database_id = "5e87766b-aed4-49f5-ba7d-9b3762956f40"

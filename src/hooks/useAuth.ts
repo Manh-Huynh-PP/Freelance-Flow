@@ -1,9 +1,10 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { User, Session } from '@supabase/supabase-js';
-import { auth } from '@/lib/supabase-auth';
+import { auth, User, Session } from '@/lib/supabase-auth';
 import { useRouter } from 'next/navigation';
+
+export type { User, Session };
 
 interface AuthState {
   user: User | null;
@@ -20,53 +21,51 @@ export function useAuth() {
   const router = useRouter();
 
   useEffect(() => {
-    // Get initial session
+    let isMounted = true;
+
+    // Retrieve initial session from /api/auth/me
     auth.getSession().then(({ data: session, error }) => {
-      // Silently ignore stale refresh token errors on initial load
-      if (error && !error.message?.includes('Refresh Token')) {
+      if (!isMounted) return;
+      if (error) {
         console.error('Error getting session:', error);
       }
-
       setAuthState({
         user: session?.user ?? null,
         session: session ?? null,
         loading: false,
       });
+    }).catch(() => {
+      if (isMounted) {
+        setAuthState({ user: null, session: null, loading: false });
+      }
     });
 
-    // Listen for auth changes
-    const { data: authListener } = auth.onAuthStateChange(
-      async (event, session) => {
-        // When refresh token is invalid, sign out cleanly and redirect
-        if (event === 'TOKEN_REFRESHED' && !session) {
-          await auth.signOut();
-          setAuthState({ user: null, session: null, loading: false });
-          router.push('/auth/login');
-          return;
-        }
+    // Listen for auth state changes (including cross-tab events via BroadcastChannel)
+    const { data: authListener } = auth.onAuthStateChange(async (event, session) => {
+      if (!isMounted) return;
 
-        setAuthState(prev => ({
-          ...prev,
-          user: session?.user ?? null,
-          session: session ?? null,
-          loading: false,
-        }));
+      setAuthState(prev => ({
+        ...prev,
+        user: session?.user ?? null,
+        session: session ?? null,
+        loading: false,
+      }));
 
-        // Redirect on sign out
-        if (event === 'SIGNED_OUT') {
-          router.push('/auth/login');
-        }
+      // Redirect to login on sign out
+      if (event === 'SIGNED_OUT') {
+        router.push('/auth/login');
       }
-    );
+    });
 
     return () => {
+      isMounted = false;
       authListener?.subscription.unsubscribe();
     };
   }, [router]);
 
-  const signIn = async (email: string, password: string) => {
+  const signIn = async (email: string, password: string, remember?: boolean) => {
     setAuthState(prev => ({ ...prev, loading: true }));
-    const result = await auth.signIn(email, password);
+    const result = await auth.signIn(email, password, remember);
     setAuthState(prev => ({ ...prev, loading: false }));
     return result;
   };
@@ -77,8 +76,6 @@ export function useAuth() {
     setAuthState(prev => ({ ...prev, loading: false }));
     return result;
   };
-
-
 
   const signOut = async () => {
     setAuthState(prev => ({ ...prev, loading: true }));
@@ -91,15 +88,14 @@ export function useAuth() {
     return await auth.resetPassword(email);
   };
 
-  const updatePassword = async (newPassword: string) => {
-    return await auth.updatePassword(newPassword);
+  const updatePassword = async (newPassword: string, currentPassword?: string) => {
+    return await auth.updatePassword(newPassword, currentPassword);
   };
 
   return {
     ...authState,
     signIn,
     signUp,
-
     signOut,
     resetPassword,
     updatePassword,
@@ -107,7 +103,9 @@ export function useAuth() {
   };
 }
 
-// Hook for protecting routes
+/**
+ * Hook for protecting client components & pages
+ */
 export function useRequireAuth(redirectUrl = '/auth/login') {
   const { isAuthenticated, loading } = useAuth();
   const router = useRouter();

@@ -1,8 +1,7 @@
 "use client";
 
 import { useEffect } from 'react';
-import { useRealtime } from '@/contexts/realtime-context';
-import type { RealtimeChannel } from '@supabase/supabase-js';
+import { useRealtime, RealtimeSubscription } from '@/contexts/realtime-context';
 
 /**
  * Hook to subscribe to real-time updates for a specific table
@@ -17,19 +16,19 @@ export function useRealtimeSubscription(
   useEffect(() => {
     if (!enabled) return;
 
-    let channel: RealtimeChannel | null = null;
+    let sub: RealtimeSubscription | null = null;
 
     const handleUpdate = (payload: any) => {
-      console.log(`📡 Real-time update for ${table}:`, payload);
+      console.log(`📡 [RealtimeSync] Update for ${table}:`, payload);
       onUpdate?.(payload);
     };
 
-    // Subscribe to table changes
-    channel = subscribeToTable(table, handleUpdate);
+    // Subscribe to table changes via BroadcastChannel
+    sub = subscribeToTable(table, handleUpdate);
 
     return () => {
-      if (channel) {
-        unsubscribe(channel);
+      if (sub) {
+        unsubscribe(sub);
       }
     };
   }, [table, enabled, subscribeToTable, unsubscribe, onUpdate]);
@@ -48,23 +47,23 @@ export function useMultipleRealtimeSubscriptions(
   useEffect(() => {
     if (!enabled || tables.length === 0) return;
 
-    const channels: RealtimeChannel[] = [];
+    const subscriptions: RealtimeSubscription[] = [];
 
     tables.forEach(table => {
       const handleUpdate = (payload: any) => {
-        console.log(`📡 Real-time update for ${table}:`, payload);
+        console.log(`📡 [RealtimeSync] Multi update for ${table}:`, payload);
         onUpdate?.(table, payload);
       };
 
-      const channel = subscribeToTable(table, handleUpdate);
-      if (channel) {
-        channels.push(channel);
+      const sub = subscribeToTable(table, handleUpdate);
+      if (sub) {
+        subscriptions.push(sub);
       }
     });
 
     return () => {
-      channels.forEach(channel => {
-        unsubscribe(channel);
+      subscriptions.forEach(sub => {
+        unsubscribe(sub);
       });
     };
   }, [tables, enabled, subscribeToTable, unsubscribe, onUpdate]);
@@ -75,17 +74,20 @@ export function useMultipleRealtimeSubscriptions(
  */
 export function useTaskRealtimeSync() {
   const onTaskUpdate = (payload: any) => {
-    const { eventType, new: newTask, old: oldTask } = payload;
+    const { eventType, new: newTask, old: oldTask } = payload || {};
     
     switch (eventType) {
       case 'INSERT':
-        console.log('✨ New task created:', newTask);
+        console.log('✨ [TaskSync] New task created:', newTask);
         break;
       case 'UPDATE': 
-        console.log('📝 Task updated:', newTask);
+        console.log('📝 [TaskSync] Task updated:', newTask);
         break;
       case 'DELETE':
-        console.log('🗑️ Task deleted:', oldTask);
+        console.log('🗑️ [TaskSync] Task deleted:', oldTask);
+        break;
+      default:
+        console.log('🔄 [TaskSync] Task event:', payload);
         break;
     }
   };
@@ -98,17 +100,20 @@ export function useTaskRealtimeSync() {
  */
 export function useProjectRealtimeSync() {
   const onProjectUpdate = (payload: any) => {
-    const { eventType, new: newProject, old: oldProject } = payload;
+    const { eventType, new: newProject, old: oldProject } = payload || {};
     
     switch (eventType) {
       case 'INSERT':
-        console.log('🎯 New project created:', newProject);
+        console.log('🎯 [ProjectSync] New project created:', newProject);
         break;
-      case 'UPDATE':
-        console.log('📊 Project updated:', newProject);
+      case 'UPDATE': 
+        console.log('📊 [ProjectSync] Project updated:', newProject);
         break;
       case 'DELETE':
-        console.log('🗑️ Project deleted:', oldProject);
+        console.log('🗑️ [ProjectSync] Project deleted:', oldProject);
+        break;
+      default:
+        console.log('🔄 [ProjectSync] Project event:', payload);
         break;
     }
   };

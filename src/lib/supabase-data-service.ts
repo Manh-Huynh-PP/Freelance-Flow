@@ -1,213 +1,282 @@
-import { getSupabaseClient } from '@/lib/supabase-auth';
-import type { AppData, Client, Project, Task, Quote, AppSettings, ThemeSettings, AIAnalysis } from '@/lib/types';
-import { initialAppData } from '@/lib/data';
-import { encrypt, decrypt } from '@/lib/encryption';
+'use client';
 
-// Helper to convert Supabase/PostgrestError to proper Error
-function toError(err: any): Error {
+import { authFetch, auth } from '@/lib/supabase-auth';
+import type {
+  AppData,
+  Client,
+  Project,
+  Task,
+  Quote,
+  AppSettings,
+  ThemeSettings,
+  AIAnalysis,
+} from '@/lib/types';
+import { initialAppData } from '@/lib/data';
+
+// Helper to convert unknown errors to standard Error instances
+export function toError(err: any): Error {
   if (err instanceof Error) return err;
   if (err?.message) return new Error(err.message);
-  if (err?.error_description) return new Error(err.error_description);
+  if (err?.error) return new Error(err.error);
   if (typeof err === 'string') return new Error(err);
   return new Error(JSON.stringify(err) || 'Unknown error');
 }
 
-// Helper to safely parse JSON or return value as single-item array
-const safeDecryptArray = (cipher: string): string[] => {
-  const decrypted = decrypt(cipher);
-  if (!decrypted) return [];
+// Helper to safely parse string array or return value as single-item array
+const safeParseStringArray = (val: any): string[] => {
+  if (!val) return [];
+  if (Array.isArray(val)) return val;
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? parsed : [val];
+    } catch {
+      return [val];
+    }
+  }
+  return [];
+};
+
+const safeJsonParse = <T>(val: any, fallback: T): T => {
+  if (val === null || val === undefined || val === '') return fallback;
+  if (typeof val !== 'string') return val as T;
   try {
-    const parsed = JSON.parse(decrypted);
-    return Array.isArray(parsed) ? parsed : [decrypted];
+    return JSON.parse(val) as T;
   } catch {
-    return [decrypted]; // Handle legacy plain text that isn't JSON
+    return fallback;
   }
 };
 
-export class SupabaseDataService {
+// Unique identifier per browser tab to prevent self-triggering BroadcastChannel listeners
+const TAB_ID =
+  typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-  private static get client() {
-    return getSupabaseClient();
+// Cross-tab synchronization via BroadcastChannel('ff-data')
+let dataChannel: BroadcastChannel | null = null;
+if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+  try {
+    dataChannel = new BroadcastChannel('ff-data');
+  } catch (err) {
+    console.warn('[ff-data] Failed to initialize BroadcastChannel:', err);
   }
+}
 
-  // Load all user data into AppData format for compatibility
-  static async loadAppData(): Promise<AppData> {
-    const client = this.client;
-
-    if (!client) {
-      throw new Error('Supabase client not available');
+function notifyDataCommitted(tables: string[]) {
+  if (dataChannel) {
+    try {
+      dataChannel.postMessage({
+        channel: 'ff-data',
+        type: 'MUTATION_COMMITTED',
+        tabId: TAB_ID,
+        payload: {
+          tables,
+          timestamp: Date.now(),
+        },
+      });
+    } catch (err) {
+      console.warn('[ff-data] Broadcast error:', err);
     }
+  }
+}
 
-    const { data: { user }, error: userError } = await client.auth.getUser();
+// Internal helper to submit collection batches to /api/data
+async function postCollections(
+  collections: Record<string, any[]>,
+  mode: 'merge' | 'replace' | 'restore' = 'replace'
+): Promise<void> {
+  const res = await authFetch('/api/data', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ collections, mode }),
+  });
 
+  if (!res.ok) {
+    const errorBody = await res.json().catch(() => ({}));
+    throw new Error(errorBody.error || `HTTP ${res.status}: Failed to save data`);
+  }
+}
+
+export class SupabaseDataService {
+  /**
+   * Loads all user data from /api/data into AppData format.
+   * Completely eliminates client-side crypto; data arrives decrypted from the server.
+   */
+  static async loadAppData(): Promise<AppData> {
+    const { data: user, error: userError } = await auth.getUser();
     if (userError) {
-      console.error('Supabase auth error:', userError);
+      console.error('[SupabaseDataService] Auth error:', userError);
       throw new Error('Authentication error: ' + userError.message);
     }
-
     if (!user) {
       throw new Error('User not authenticated');
     }
 
     try {
-      // Fetch all data in parallel
-      const [clientsRes, projectsRes, tasksRes, quotesRes, settingsRes, workSessionsRes, collaboratorsRes, categoriesRes, fixedCostsRes, expensesRes, notesRes, eventsRes, quoteTemplatesRes, collaboratorQuotesRes, aiAnalysesRes] = await Promise.all([
-        client.from('clients').select('*'),
-        client.from('projects').select('*'),
-        client.from('tasks').select('*'),
-        client.from('quotes').select('*'), // Don't join quote_items - data is in quote_data JSONB
-        client.from('user_settings').select('*').single(),
-        client.from('work_sessions').select('*'),
-        client.from('collaborators').select('*'),
-        client.from('categories').select('*'),
-        client.from('fixed_costs').select('*'),
-        client.from('expenses').select('*'),
-        client.from('notes').select('*'),
-        client.from('events').select('*'),
-        client.from('quote_templates').select('*'),
-        client.from('collaborator_quotes').select('*'),
-        client.from('ai_analyses').select('*'),
-      ]);
+      const res = await authFetch('/api/data', { method: 'GET' });
+      if (!res.ok) {
+        const errorBody = await res.json().catch(() => ({}));
+        throw new Error(errorBody.error || `HTTP ${res.status}: Failed to load app data`);
+      }
 
-      // Handle potential errors
-      const checkError = (res: any, name: string) => {
-        if (res.error && res.error.code !== 'PGRST116') { // PGRST116 is "no rows found"
-          console.warn(`Error loading ${name}:`, res.error);
-          return [];
-        }
-        return res.data || [];
-      };
+      const envelope = await res.json();
+      const data = envelope.data || envelope;
 
-      const clients = checkError(clientsRes, 'clients');
-      const projects = checkError(projectsRes, 'projects');
-      const tasks = checkError(tasksRes, 'tasks');
-      const quotes = checkError(quotesRes, 'quotes');
-      const workSessions = checkError(workSessionsRes, 'workSessions');
-      const collaborators = checkError(collaboratorsRes, 'collaborators');
-      const categories = checkError(categoriesRes, 'categories');
-      const fixedCosts = checkError(fixedCostsRes, 'fixedCosts');
-      const expenses = checkError(expensesRes, 'expenses');
-      const notes = checkError(notesRes, 'notes');
-      const events = checkError(eventsRes, 'events');
-      const aiAnalyses = checkError(aiAnalysesRes, 'aiAnalyses');
+      const clients = data.clients || [];
+      const projects = data.projects || [];
+      const tasks = data.tasks || [];
+      const quotes = data.quotes || [];
+      const quoteItems = data.quote_items || [];
+      const workSessions = data.work_sessions || [];
+      const collaborators = data.collaborators || [];
+      const categories = data.categories || [];
+      const fixedCosts = data.fixed_costs || [];
+      const expenses = data.expenses || [];
+      const notes = data.notes || [];
+      const events = data.events || [];
+      const quoteTemplates = data.quote_templates || [];
+      const collaboratorQuotes = data.collaborator_quotes || [];
+      const aiAnalyses = data.ai_analyses || [];
+      const aiProductivityAnalyses = data.ai_productivity_analyses || [];
+      const userSettingsRows = data.user_settings || [];
 
-      // Decrypt sensitive client data
-      const decryptedClients = clients.map((c: any) => ({
-        ...c,
-
-        name: decrypt(c.name), // Decrypt name
-        company: decrypt(c.company), // Decrypt company
-        email: safeDecryptArray(c.email),
-        phone: safeDecryptArray(c.phone),
-        address: decrypt(c.address),
-        notes: decrypt(c.notes),
-      }));
-
-      // Decrypt note content
-      const decryptedNotes = notes.map((n: any) => ({
-        ...n,
-        title: decrypt(n.title),
-        content: decrypt(n.content),
-      }));
-      const quoteTemplates = checkError(quoteTemplatesRes, 'quoteTemplates');
-      const collaboratorQuotes = checkError(collaboratorQuotesRes, 'collaboratorQuotes');
-
-      // Settings handling - create default if doesn't exist
+      // Map settings
       let settings: AppSettings = initialAppData.appSettings;
-
-      if (settingsRes.data) {
+      const settingsRow = Array.isArray(userSettingsRows) ? userSettingsRows[0] : userSettingsRows;
+      if (settingsRow) {
         const defaultTheme: ThemeSettings = { primary: '#6366f1', accent: '#8b5cf6' };
+        const rawTheme = safeJsonParse<any>(settingsRow.theme, defaultTheme);
+        const parsedTheme: ThemeSettings =
+          rawTheme && typeof rawTheme === 'object' && typeof rawTheme.primary === 'string'
+            ? rawTheme
+            : defaultTheme;
+
+        const rawExtra = safeJsonParse<any>(settingsRow.settings_json, {});
+        const extraSettings = rawExtra && typeof rawExtra === 'object' ? rawExtra : {};
+
         settings = {
           ...initialAppData.appSettings,
-          language: settingsRes.data.language || 'en',
-          theme: settingsRes.data.theme ? JSON.parse(settingsRes.data.theme) : defaultTheme,
-          currency: settingsRes.data.currency || 'VND',
-          googleApiKey: settingsRes.data.google_api_key || '',
-          googleModel: settingsRes.data.google_model || 'gemini-2.5-flash',
-          ...settingsRes.data.settings_json,
+          language: settingsRow.language || 'en',
+          theme: parsedTheme,
+          currency: settingsRow.currency || 'VND',
+          googleApiKey: settingsRow.google_api_key || '',
+          googleModel: settingsRow.google_model || 'gemini-2.5-flash',
+          ...extraSettings,
         };
       }
 
-
-
       return {
-        ...initialAppData, // Start with defaults to ensure all properties exist
-        clients: decryptedClients as Client[],
+        ...initialAppData,
+        clients: clients.map((c: any) => {
+          const extraData = c.client_data || {};
+          return {
+            ...c,
+            ...extraData,
+            name: c.name || '',
+            company: c.company || '',
+            email: safeParseStringArray(c.email),
+            phone: safeParseStringArray(c.phone),
+            address: c.address || '',
+            notes: c.notes || '',
+          };
+        }) as Client[],
+
         projects: projects.map((p: any) => {
-          // Restore extra data from project_data JSONB
           const extraData = p.project_data || {};
-          // Remove snake_case fields that would conflict with camelCase
           const { client_id, start_date, end_date, task_ids, project_data, user_id, created_at, updated_at, ...restP } = p;
           return {
-            ...restP,       // Spread remaining fields from Supabase (id, name, description, status)
-            ...extraData,   // Spread extra data from JSONB
-            // Override with properly converted fields from DB columns
+            ...restP,
+            ...extraData,
             id: p.id,
-            name: decrypt(p.name),
-            description: decrypt(p.description),
+            name: p.name || '',
+            description: p.description || '',
             status: p.status || 'active',
-            clientId: p.client_id || undefined,
-            startDate: p.start_date ? new Date(p.start_date) : undefined,
-            endDate: p.end_date ? new Date(p.end_date) : undefined,
-            tasks: p.task_ids || [],
+            clientId: p.client_id || extraData.clientId || undefined,
+            startDate: p.start_date ? new Date(p.start_date) : (extraData.startDate ? new Date(extraData.startDate) : undefined),
+            endDate: p.end_date ? new Date(p.end_date) : (extraData.endDate ? new Date(extraData.endDate) : undefined),
+            tasks: Array.isArray(p.task_ids)
+              ? p.task_ids
+              : (typeof p.task_ids === 'string' ? safeJsonParse(p.task_ids, []) : (Array.isArray(extraData.tasks) ? extraData.tasks : [])),
           };
         }) as Project[],
+
         tasks: tasks.map((task: any) => {
-          // Restore extra data from task_data JSONB (briefLink, driveLink, collaboratorIds, etc.)
           const extraData = task.task_data || {};
-          // Remove snake_case fields that would conflict with camelCase
-          const { project_id, client_id, category_id, quote_id, start_date, task_data, user_id, created_at, updated_at, estimated_hours, actual_hours, ...restTask } = task;
+          const {
+            project_id, client_id, category_id, quote_id, start_date, task_data,
+            user_id, created_at, updated_at, estimated_hours, actual_hours,
+            eisenhower_quadrant, deleted_at,
+            ...restTask
+          } = task;
+
           return {
-            ...restTask,    // Spread remaining fields (id, name, description, status, priority, deadline, tags, etc.)
-            ...extraData,   // Spread extra data from JSONB
-            // Override with properly converted fields from DB columns
+            ...restTask,
+            ...extraData,
             id: task.id,
-            name: decrypt(task.name),
-            description: decrypt(task.description),
+            name: task.name || '',
+            description: task.description || '',
             status: task.status || 'todo',
             priority: task.priority || 'medium',
-            projectId: task.project_id || undefined,
-            clientId: task.client_id || '',
-            categoryId: task.category_id || 'default',
-            quoteId: task.quote_id || '',
-            startDate: task.start_date ? new Date(task.start_date) : new Date(),
-            deadline: task.deadline ? new Date(task.deadline) : new Date(),
-            estimatedHours: task.estimated_hours || 0,
-            actualHours: task.actual_hours || 0,
-            createdAt: task.created_at || new Date().toISOString(),
+            projectId: task.project_id || extraData.projectId || undefined,
+            clientId: task.client_id || extraData.clientId || '',
+            categoryId: task.category_id || extraData.categoryId || 'default',
+            quoteId: task.quote_id || extraData.quoteId || '',
+            startDate: task.start_date ? new Date(task.start_date) : (extraData.startDate ? new Date(extraData.startDate) : new Date()),
+            deadline: task.deadline ? new Date(task.deadline) : (extraData.deadline ? new Date(extraData.deadline) : new Date()),
+            estimatedHours: task.estimated_hours ?? extraData.estimatedHours ?? 0,
+            actualHours: task.actual_hours ?? extraData.actualHours ?? 0,
+            eisenhowerQuadrant: task.eisenhower_quadrant || extraData.eisenhowerQuadrant || undefined,
+            deletedAt: task.deleted_at || extraData.deletedAt || undefined,
+            tags: Array.isArray(task.tags)
+              ? task.tags
+              : (typeof task.tags === 'string' ? safeJsonParse(task.tags, []) : []),
+            vector: Array.isArray(task.vector)
+              ? task.vector
+              : (typeof task.vector === 'string' ? safeJsonParse(task.vector, undefined) : undefined),
+            createdAt: task.created_at || extraData.createdAt || new Date().toISOString(),
           };
         }) as Task[],
+
         quotes: quotes.map((quote: any) => {
-          // Restore full quote data from JSONB quote_data field
           const extraData = quote.quote_data || {};
-
-
+          let sections = Array.isArray(extraData.sections) ? extraData.sections : [];
+          if (sections.length === 0 && quoteItems.length > 0) {
+            const matchingItems = quoteItems
+              .filter((qi: any) => qi.quote_id === quote.id)
+              .sort((a: any, b: any) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
+            if (matchingItems.length > 0) {
+              sections = [
+                {
+                  id: `section-${quote.id}-0`,
+                  name: 'Items',
+                  items: matchingItems.map((qi: any) => ({
+                    id: qi.id,
+                    description: qi.description || qi.name || '',
+                    unitPrice: qi.unit_price ?? 0,
+                    quantity: qi.quantity ?? 1,
+                    customFields: {},
+                  })),
+                },
+              ];
+            }
+          }
           return {
+            ...extraData,
             id: quote.id,
-            status: quote.status || 'draft',
-            total: quote.total_amount || 0,
-            // Restore sections, payments, columns, amountPaid from quote_data
-            sections: extraData.sections || (quote.quote_items ? [{
-              id: 'default',
-              name: 'Items',
-              items: quote.quote_items.map((item: any) => ({
-                id: item.id,
-                description: item.description || item.name,
-                unitPrice: item.unit_price || 0,
-                quantity: item.quantity || 1,
-              }))
-            }] : []),
+            status: quote.status || extraData.status || 'draft',
+            total: quote.total_amount ?? extraData.total ?? 0,
+            sections,
             payments: extraData.payments || [],
             columns: extraData.columns,
             amountPaid: extraData.amountPaid || 0,
-            // IMPORTANT: Restore paidDate and payment details for correct revenue date calculation
             paidDate: extraData.paidDate,
             paymentMethod: extraData.paymentMethod,
             paymentNotes: extraData.paymentNotes,
-            // FIXED: Restore grandTotalFormula for summary calculations
             grandTotalFormula: extraData.grandTotalFormula,
           };
         }) as Quote[],
+
         workSessions: workSessions.map((session: any) => ({
           ...session,
           taskId: session.task_id,
@@ -216,703 +285,754 @@ export class SupabaseDataService {
           endTime: session.end_time ? new Date(session.end_time) : undefined,
           durationMinutes: session.duration_minutes || 0,
         })),
+
         collaborators: collaborators.map((c: any) => {
           const extraData = c.collaborator_data || {};
           return {
             ...c,
             ...extraData,
-            name: decrypt(c.name),
-            email: decrypt(c.email),
-            phone: decrypt(c.phone),
-            notes: decrypt(c.notes)
+            name: c.name || '',
+            email: c.email || '',
+            phone: c.phone || '',
+            notes: c.notes || '',
           };
         }),
+
         categories: categories.map((c: any) => {
           const extraData = c.category_data || {};
           return { ...c, ...extraData };
         }),
+
         fixedCosts: fixedCosts.map((fc: any) => {
           const extraData = fc.cost_data || {};
           return {
             ...extraData,
             id: fc.id,
-            name: decrypt(fc.name),
+            name: fc.name || '',
             amount: fc.amount,
             frequency: fc.frequency,
             category: fc.category,
-            isActive: fc.is_active ?? extraData.isActive ?? true,
+            isActive: fc.is_active !== undefined && fc.is_active !== null
+              ? (fc.is_active === 1 || fc.is_active === true)
+              : (extraData.isActive ?? true),
             startDate: extraData.startDate || fc.start_date,
             endDate: extraData.endDate || fc.end_date,
             createdAt: extraData.createdAt || fc.created_at,
             updatedAt: extraData.updatedAt || fc.updated_at,
           };
         }),
+
         expenses: expenses.map((e: any) => {
           const extraData = e.expense_data || {};
-          return { ...e, ...extraData, name: decrypt(e.name), notes: decrypt(e.notes) };
+          return {
+            ...e,
+            ...extraData,
+            name: e.name || '',
+            notes: e.notes || '',
+            projectId: e.project_id || extraData.projectId,
+            taskId: e.task_id || extraData.taskId,
+          };
         }),
-        notes: decryptedNotes.map((n: any) => {
+
+        notes: notes.map((n: any) => {
           const extraData = n.note_data || {};
-          return { ...n, ...extraData };
+          const { note_data, user_id, created_at, updated_at, ...restNote } = n;
+          const resolvedText = extraData.text ?? n.content ?? '';
+          const resolvedContent = n.content || extraData.content || resolvedText;
+          return {
+            ...restNote,
+            ...extraData,
+            id: extraData.id ?? n.id,
+            title: n.title || extraData.title || '',
+            content: resolvedContent,
+            text: resolvedText,
+          };
         }),
+
         events: events.map((ev: any) => {
           const extraData = ev.event_data || {};
-          return { ...ev, ...extraData, name: decrypt(ev.name), notes: decrypt(ev.notes) };
+          return {
+            ...ev,
+            ...extraData,
+            name: ev.name || '',
+            notes: ev.notes || '',
+            startTime: ev.start_time || extraData.startTime,
+            endTime: ev.end_time || extraData.endTime,
+            taskIds: ev.task_ids || extraData.taskIds || [],
+          };
         }),
+
         quoteTemplates: quoteTemplates.map((t: any) => {
           const extraData = t.template_data || {};
           return { ...t, ...extraData };
         }),
+
         collaboratorQuotes: collaboratorQuotes.map((cq: any) => {
           const extraData = cq.quote_data || {};
+          const { quote_data, collaborator_id, task_id, total_amount, user_id, created_at, updated_at, ...restCq } = cq;
           return {
-            ...cq,
+            ...restCq,
             ...extraData,
-            collaboratorId: cq.collaborator_id,
-            taskId: cq.task_id,
-            total: cq.total_amount || 0,
+            id: cq.id,
+            collaboratorId: cq.collaborator_id ?? extraData.collaboratorId ?? '',
+            taskId: cq.task_id ?? extraData.taskId ?? '',
+            total: cq.total_amount ?? extraData.total ?? 0,
+            paymentStatus: extraData.paymentStatus || (cq.status === 'paid' ? 'paid' : 'pending'),
           };
         }),
+
         aiAnalyses: aiAnalyses.map((a: any) => ({
+          ...(a.analysis_data || {}),
           id: a.id,
           userId: a.user_id || 'user-1',
-          timestamp: a.timestamp,
-          analysis: a.analysis
+          timestamp: a.timestamp || a.created_at,
+          analysis: safeJsonParse(a.analysis, a.analysis) || safeJsonParse(a.result, a.result),
         })),
+
+        aiProductivityAnalyses: aiProductivityAnalyses.map((ap: any) => ({
+          ...(ap.analysis_data || {}),
+          id: ap.id,
+          userId: ap.user_id || 'user-1',
+          type: ap.type,
+          result: ap.result,
+          createdAt: ap.created_at,
+        })),
+
         appSettings: settings,
       };
     } catch (error) {
-      console.error('Error loading app data:', error);
+      console.error('[SupabaseDataService] Error loading app data:', error);
       throw error;
     }
   }
 
-  // Save individual collections
+  // 1. Clients
   static async saveClients(clients: Client[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
+    const uniqueClients = Array.from(new Map(clients.map((c) => [c.id, c])).values());
+    const payload = uniqueClients.map((c) => {
+      const { id, name, email, phone, address, company, notes, ...extraData } = c as any;
+      return {
+        id,
+        name: name || '',
+        email: email || [],
+        phone: phone || [],
+        address: address || '',
+        company: company || '',
+        notes: notes || '',
+        client_data: extraData,
+      };
+    });
 
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    // Delete existing and insert new ones (simple approach)
-    await client.from('clients').delete().neq('id', 'dummy'); // Delete all
-
-    if (clients.length > 0) {
-      // Deduplicate clients by ID
-      const uniqueClients = Array.from(new Map(clients.map(c => [c.id, c])).values());
-
-      const clientsWithUserId = uniqueClients.map(c => {
-        const { id, name, email, phone, address, company, notes, ...extraData } = c as any;
-        return {
-          id,
-          user_id: user.data.user!.id,
-          name: encrypt(name || ''),
-          email: encrypt(JSON.stringify(email || [])),
-          phone: encrypt(JSON.stringify(phone || [])),
-          address: encrypt(address || ''),
-          company: encrypt(company || ''),
-          notes: encrypt(notes || ''),
-          client_data: extraData, // Store extra fields in JSONB
-        };
-      });
-
-      const { error } = await client.from('clients').upsert(clientsWithUserId, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
+    await postCollections({ clients: payload }, 'replace');
+    notifyDataCommitted(['clients']);
   }
 
+  // 2. Projects
   static async saveProjects(projects: Project[], validClientIds?: Set<string>): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
+    const uniqueProjects = Array.from(new Map(projects.map((p) => [p.id, p])).values());
+    const payload = uniqueProjects.map((p) => {
+      const {
+        id, name, description, clientId, status, startDate, endDate, tasks,
+        client_id, start_date, end_date, task_ids, project_data, user_id, created_at, updated_at,
+        ...extraData
+      } = p as any;
+      const rawClientId = clientId || client_id || null;
+      const validClientId = rawClientId
+        ? (validClientIds ? (validClientIds.has(rawClientId) ? rawClientId : null) : rawClientId)
+        : null;
 
-    if (!user.data.user) throw new Error('User not authenticated');
+      return {
+        id,
+        name: name || '',
+        description: description || '',
+        client_id: validClientId,
+        status: status || 'active',
+        start_date: startDate instanceof Date ? startDate.toISOString() : startDate,
+        end_date: endDate instanceof Date ? endDate.toISOString() : endDate,
+        task_ids: tasks || [],
+        project_data: { ...extraData, ...(validClientId ? { clientId: validClientId } : {}) },
+      };
+    });
 
-    await client.from('projects').delete().neq('id', 'dummy');
+    await postCollections({ projects: payload }, 'replace');
+    notifyDataCommitted(['projects']);
+  }
 
-    if (projects.length > 0) {
-      // Deduplicate projects by ID
-      const uniqueProjects = Array.from(new Map(projects.map(p => [p.id, p])).values());
+  // 3. Tasks
+  static async saveTasks(tasks: Task[]): Promise<void> {
+    const uniqueTasks = Array.from(new Map(tasks.map((t) => [t.id, t])).values());
+    const payload = uniqueTasks.map((t) => {
+      const {
+        id, name, description, status, priority, projectId, clientId,
+        categoryId, quoteId, startDate, deadline, estimatedHours,
+        actualHours, eisenhowerQuadrant, tags, vector, deletedAt,
+        project_id, client_id, category_id, quote_id, start_date, task_data,
+        user_id, created_at, updated_at, estimated_hours, actual_hours,
+        eisenhower_quadrant, deleted_at,
+        ...extraData
+      } = t as any;
 
-      const projectsWithUserId = uniqueProjects.map(p => {
-        // Destructure known fields, rest goes to extraData
-        const {
-          id, name, description, clientId, status, startDate, endDate, tasks,
-          // Also remove any snake_case fields that may have leaked from previous loads
-          client_id, start_date, end_date, task_ids, project_data, user_id, created_at, updated_at,
-          ...extraData
-        } = p as any;
-        // Only set client_id if it's a valid client ID (or null if not provided/invalid)
-        const validClientId = clientId && validClientIds?.has(clientId) ? clientId : null;
+      return {
+        id,
+        name: name || '',
+        description: description || '',
+        status: status || 'todo',
+        priority: priority || 'medium',
+        project_id: projectId || null,
+        client_id: clientId || null,
+        category_id: categoryId || 'default',
+        quote_id: quoteId || null,
+        start_date: startDate instanceof Date ? startDate.toISOString() : startDate,
+        deadline: deadline instanceof Date ? deadline.toISOString() : deadline,
+        estimated_hours: estimatedHours || 0,
+        actual_hours: actualHours || 0,
+        eisenhower_quadrant: eisenhowerQuadrant || null,
+        tags: tags || [],
+        vector: vector || null,
+        deleted_at: deletedAt instanceof Date ? deletedAt.toISOString() : (deletedAt || null),
+        task_data: extraData,
+      };
+    });
+
+    await postCollections({ tasks: payload }, 'replace');
+    notifyDataCommitted(['tasks']);
+  }
+
+  // 4. Quotes & Quote Items
+  static async saveQuotes(quotes: Quote[]): Promise<void> {
+    const uniqueQuotes = Array.from(new Map(quotes.map((q) => [q.id, q])).values());
+    const quotesPayload = uniqueQuotes.map((q) => {
+      const { id, status, total, quote_data, user_id, created_at, updated_at, total_amount, ...extraData } = q as any;
+      return {
+        id,
+        title: id || 'Quote',
+        description: '',
+        status: status || 'draft',
+        total_amount: total ?? total_amount ?? 0,
+        quote_data: extraData,
+      };
+    });
+
+    const allItems: any[] = [];
+    let globalItemIndex = 0;
+    const insertedQuoteIds = new Set(uniqueQuotes.map((q) => q.id).filter(Boolean));
+
+    uniqueQuotes.forEach((quote) => {
+      if (!quote || !quote.id || !insertedQuoteIds.has(quote.id)) return;
+      if (quote.sections) {
+        quote.sections.forEach((section: any, sectionIndex: number) => {
+          if (section.items) {
+            section.items.forEach((item: any, itemIndex: number) => {
+              const rawItemId = item.id ? String(item.id) : `s${sectionIndex}-i${itemIndex}-${globalItemIndex}`;
+              const itemId = rawItemId.startsWith(`${quote.id}:`) || rawItemId.startsWith(`${quote.id}-`)
+                ? rawItemId
+                : `${quote.id}:${rawItemId}`;
+              const qty = item.quantity !== undefined ? (Number(item.quantity) || 0) : 1;
+              const price = Number(item.unitPrice) || 0;
+              allItems.push({
+                id: itemId,
+                quote_id: quote.id,
+                name: item.description || '',
+                description: item.description || '',
+                quantity: qty,
+                unit_price: price,
+                total_price: price * qty,
+                sort_order: globalItemIndex++,
+              });
+            });
+          }
+        });
+      }
+    });
+
+    await postCollections({ quotes: quotesPayload, quote_items: allItems }, 'replace');
+    notifyDataCommitted(['quotes', 'quote_items']);
+  }
+
+  // 5. User Settings
+  static async saveSettings(settings: AppSettings): Promise<void> {
+    const settingsData = {
+      language: settings.language || 'en',
+      theme: JSON.stringify(settings.theme || { primary: '#6366f1', accent: '#8b5cf6' }),
+      currency: settings.currency || 'VND',
+      google_api_key: settings.googleApiKey || '',
+      google_model: settings.googleModel || 'gemini-2.5-flash',
+      settings_json: settings,
+    };
+
+    await postCollections({ user_settings: [settingsData] }, 'replace');
+    notifyDataCommitted(['user_settings']);
+  }
+
+  // 6. Work Sessions
+  static async saveWorkSessions(sessions: any[]): Promise<void> {
+    const payload = sessions.map((s) => ({
+      id: s.id,
+      task_id: s.taskId || null,
+      project_id: s.projectId || null,
+      start_time: s.startTime instanceof Date ? s.startTime.toISOString() : (s.startTime || null),
+      end_time: s.endTime instanceof Date ? s.endTime.toISOString() : (s.endTime || null),
+      duration_minutes: s.durationMinutes || 0,
+      description: s.description || null,
+    }));
+
+    await postCollections({ work_sessions: payload }, 'replace');
+    notifyDataCommitted(['work_sessions']);
+  }
+
+  // 7. Collaborators
+  static async saveCollaborators(collaborators: any[]): Promise<void> {
+    const uniqueCollaborators = Array.from(new Map(collaborators.map((c) => [c.id, c])).values());
+    const payload = uniqueCollaborators.map((c) => {
+      const { id, name, email, phone, role, rate, notes, ...extraData } = c;
+      return {
+        id,
+        name: name || '',
+        email: email || '',
+        phone: phone || '',
+        role: role || null,
+        rate: rate || null,
+        notes: notes || '',
+        collaborator_data: extraData,
+      };
+    });
+
+    await postCollections({ collaborators: payload }, 'replace');
+    notifyDataCommitted(['collaborators']);
+  }
+
+  // 8. Collaborator Quotes
+  static async saveCollaboratorQuotes(quotes: any[]): Promise<void> {
+    const uniqueQuotes = Array.from(new Map(quotes.map((q) => [q.id, q])).values());
+    const payload = uniqueQuotes.map((q) => {
+      const {
+        id, collaboratorId, taskId, status, total,
+        collaborator_id, task_id, total_amount, quote_data, user_id, created_at, updated_at,
+        ...extraData
+      } = q;
+      return {
+        id,
+        collaborator_id: collaboratorId || collaborator_id || null,
+        task_id: taskId || task_id || null,
+        status: status || extraData.paymentStatus || null,
+        total_amount: total ?? total_amount ?? 0,
+        quote_data: extraData,
+      };
+    });
+
+    await postCollections({ collaborator_quotes: payload }, 'replace');
+    notifyDataCommitted(['collaborator_quotes']);
+  }
+
+  // 9. Categories
+  static async saveCategories(categories: any[]): Promise<void> {
+    const payload = categories.map((c) => {
+      const { id, name, color, icon, ...extraData } = c;
+      return {
+        id,
+        name: name || '',
+        color: color || null,
+        icon: icon || null,
+        category_data: extraData,
+      };
+    });
+
+    await postCollections({ categories: payload }, 'replace');
+    notifyDataCommitted(['categories']);
+  }
+
+  // 10. Quote Templates
+  static async saveQuoteTemplates(templates: any[]): Promise<void> {
+    const payload = templates.map((t) => {
+      const { id, name, description, ...extraData } = t;
+      return {
+        id,
+        name: name || '',
+        description: description || '',
+        template_data: extraData,
+      };
+    });
+
+    await postCollections({ quote_templates: payload }, 'replace');
+    notifyDataCommitted(['quote_templates']);
+  }
+
+  // 11. Notes
+  static async saveNotes(notes: any[]): Promise<void> {
+    const payload = notes.map((n) => {
+      const { id, title, content, color, position, note_data, user_id, created_at, updated_at, ...extraData } = n;
+      const resolvedContent = content || extraData.text || '';
+      return {
+        id: id !== undefined && id !== null ? String(id) : undefined,
+        title: title || '',
+        content: resolvedContent,
+        color: color || null,
+        position: position || null,
+        note_data: { ...extraData, id, text: extraData.text ?? resolvedContent },
+      };
+    });
+
+    await postCollections({ notes: payload }, 'replace');
+    notifyDataCommitted(['notes']);
+  }
+
+  // 12. Events
+  static async saveEvents(events: any[]): Promise<void> {
+    const payload = events.map((e) => {
+      const { id, name, startTime, endTime, taskIds, color, icon, notes, ...extraData } = e;
+      return {
+        id,
+        name: name || '',
+        start_time: startTime instanceof Date ? startTime.toISOString() : (startTime || null),
+        end_time: endTime instanceof Date ? endTime.toISOString() : (endTime || null),
+        task_ids: taskIds || [],
+        color: color || null,
+        icon: icon || null,
+        notes: notes || '',
+        event_data: extraData,
+      };
+    });
+
+    await postCollections({ events: payload }, 'replace');
+    notifyDataCommitted(['events']);
+  }
+
+  // 13. Fixed Costs
+  static async saveFixedCosts(costs: any[]): Promise<void> {
+    const payload = costs.map((c) => {
+      const { id, name, amount, frequency, category, isActive, startDate, endDate, createdAt, updatedAt, ...extraData } = c;
+      return {
+        id,
+        name: name || '',
+        amount: amount || 0,
+        frequency: frequency || 'monthly',
+        category: category || null,
+        is_active: isActive === false ? 0 : 1,
+        cost_data: {
+          ...extraData,
+          startDate,
+          endDate,
+          createdAt,
+          updatedAt,
+        },
+      };
+    });
+
+    await postCollections({ fixed_costs: payload }, 'replace');
+    notifyDataCommitted(['fixed_costs']);
+  }
+
+  // 14. Expenses
+  static async saveExpenses(expenses: any[]): Promise<void> {
+    const payload = expenses.map((e) => {
+      const { id, name, amount, date, category, projectId, taskId, notes, ...extraData } = e;
+      return {
+        id,
+        name: name || '',
+        amount: amount || 0,
+        date: date instanceof Date ? date.toISOString() : (date || null),
+        category: category || null,
+        project_id: projectId || null,
+        task_id: taskId || null,
+        notes: notes || '',
+        expense_data: extraData,
+      };
+    });
+
+    await postCollections({ expenses: payload }, 'replace');
+    notifyDataCommitted(['expenses']);
+  }
+
+  // 15. Single AI Analysis
+  static async saveAIAnalysis(analysis: AIAnalysis): Promise<void> {
+    const data = {
+      id: analysis.id,
+      timestamp: analysis.timestamp,
+      analysis: analysis.analysis,
+    };
+    await postCollections({ ai_analyses: [data] }, 'merge');
+    notifyDataCommitted(['ai_analyses']);
+  }
+
+  // 16. Entire App Data Save / Restore
+  static async saveAppData(appData: AppData, forceWrite = false, isRestore = false): Promise<void> {
+    const { data: user } = await auth.getUser();
+    if (!user) throw new Error('User not authenticated');
+
+    const uniqueQuotes = Array.from(new Map((appData.quotes || []).map((q) => [q.id, q])).values());
+    const allQuoteItems: any[] = [];
+    let globalItemIndex = 0;
+    uniqueQuotes.forEach((quote: any) => {
+      if (!quote || !quote.id || !quote.sections) return;
+      quote.sections.forEach((section: any, sectionIndex: number) => {
+        if (!section.items) return;
+        section.items.forEach((item: any, itemIndex: number) => {
+          const rawItemId = item.id ? String(item.id) : `s${sectionIndex}-i${itemIndex}-${globalItemIndex}`;
+          const itemId = rawItemId.startsWith(`${quote.id}:`) || rawItemId.startsWith(`${quote.id}-`)
+            ? rawItemId
+            : `${quote.id}:${rawItemId}`;
+          const qty = item.quantity !== undefined ? (Number(item.quantity) || 0) : 1;
+          const price = Number(item.unitPrice) || 0;
+          allQuoteItems.push({
+            id: itemId,
+            quote_id: quote.id,
+            name: item.description || '',
+            description: item.description || '',
+            quantity: qty,
+            unit_price: price,
+            total_price: price * qty,
+            sort_order: globalItemIndex++,
+          });
+        });
+      });
+    });
+
+    const collections: Record<string, any[]> = {
+      clients: (appData.clients || []).map((c: any) => {
+        const { id, name, email, phone, address, company, notes, ...extraData } = c;
         return {
           id,
-          user_id: user.data.user!.id,
-          name: encrypt(name || ''),
-          description: encrypt(description || ''),
-          client_id: validClientId,
+          name: name || '',
+          email: email || [],
+          phone: phone || [],
+          address: address || '',
+          company: company || '',
+          notes: notes || '',
+          client_data: extraData,
+        };
+      }),
+      projects: (appData.projects || []).map((p: any) => {
+        const { id, name, description, clientId, status, startDate, endDate, tasks, ...extraData } = p;
+        return {
+          id,
+          name: name || '',
+          description: description || '',
+          client_id: clientId || null,
           status: status || 'active',
           start_date: startDate instanceof Date ? startDate.toISOString() : startDate,
           end_date: endDate instanceof Date ? endDate.toISOString() : endDate,
-          task_ids: tasks,
-          project_data: extraData, // Store extra fields in JSONB (now clean of snake_case)
+          task_ids: tasks || [],
+          project_data: { ...extraData, ...(clientId ? { clientId } : {}) },
         };
-      });
-
-      const { error } = await client.from('projects').upsert(projectsWithUserId, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  static async saveTasks(tasks: Task[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('tasks').delete().neq('id', 'dummy');
-
-    if (tasks.length > 0) {
-      // Deduplicate tasks by ID
-      const uniqueTasks = Array.from(new Map(tasks.map(t => [t.id, t])).values());
-
-      const tasksWithUserId = uniqueTasks.map(t => {
-        // Extract only DB columns, store rest in task_data JSONB
-        // Also remove any snake_case fields that may have leaked from previous loads
+      }),
+      tasks: (appData.tasks || []).map((t: any) => {
         const {
           id, name, description, status, priority, projectId, clientId,
           categoryId, quoteId, startDate, deadline, estimatedHours,
           actualHours, eisenhowerQuadrant, tags, vector, deletedAt,
-          // Remove snake_case fields
-          project_id, client_id, category_id, quote_id, start_date, task_data,
-          user_id, created_at, updated_at, estimated_hours, actual_hours,
-          eisenhower_quadrant, deleted_at,
           ...extraData
-        } = t as any;
-
+        } = t;
         return {
           id,
-          user_id: user.data.user!.id,
-          name: encrypt(name || ''),
-          description: encrypt(description || ''),
-          status: status || 'todo',
-          priority,
-          project_id: projectId,
-          client_id: clientId,
-          category_id: categoryId,
-          quote_id: quoteId,
+          name: name || '',
+          description: description || '',
+          status: t.status || 'todo',
+          priority: t.priority || 'medium',
+          project_id: projectId || null,
+          client_id: clientId || null,
+          category_id: categoryId || 'default',
+          quote_id: quoteId || null,
           start_date: startDate instanceof Date ? startDate.toISOString() : startDate,
           deadline: deadline instanceof Date ? deadline.toISOString() : deadline,
-          estimated_hours: estimatedHours,
-          actual_hours: actualHours,
-          eisenhower_quadrant: eisenhowerQuadrant,
-          tags,
-          vector,
-          deleted_at: deletedAt,
-          task_data: extraData, // Store all extra fields in JSONB (now clean of snake_case)
+          estimated_hours: estimatedHours || 0,
+          actual_hours: actualHours || 0,
+          eisenhower_quadrant: eisenhowerQuadrant || null,
+          tags: tags || [],
+          vector: vector || null,
+          deleted_at: deletedAt instanceof Date ? deletedAt.toISOString() : (deletedAt || null),
+          task_data: extraData,
         };
-      });
-
-      const { error } = await client.from('tasks').upsert(tasksWithUserId, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  static async saveQuotes(quotes: Quote[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('quotes').delete().neq('id', 'dummy');
-    await client.from('quote_items').delete().neq('id', 'dummy');
-
-    if (quotes.length > 0) {
-      // Deduplicate quotes by ID
-      const uniqueQuotes = Array.from(new Map(quotes.map(q => [q.id, q])).values());
-
-      // Insert quotes first - store all quote data in JSONB
-      const quotesWithUserId = uniqueQuotes.map(q => {
-        const { id, status, total, ...extraData } = q as any;
+      }),
+      quotes: uniqueQuotes.map((q: any) => {
+        const { id, status, total, ...extraData } = q;
         return {
           id,
-          user_id: user.data.user!.id,
-          title: encrypt(id), // Encrypt ID as title since it's used as title if no other title provided. Wait, actually we can just encrypt 'Quote' or leave it to standard logic. Let's encrypt id.
+          title: id || 'Quote',
+          description: '',
           status: status || 'draft',
           total_amount: total || 0,
-          description: encrypt(''),
-          quote_data: extraData, // Store sections, items, etc. in JSONB
-        };
-      });
-
-
-      const { error: quotesError } = await client.from('quotes').upsert(quotesWithUserId, { onConflict: 'user_id,id' });
-      if (quotesError) throw toError(quotesError);
-
-      // Insert quote items (for querying purposes)
-      const allItems: any[] = [];
-      let globalItemIndex = 0;
-      // Build a fast lookup of inserted quote IDs to satisfy FK
-      const insertedQuoteIds = new Set(quotesWithUserId.map(q => q.id).filter(Boolean));
-      quotes.forEach(quote => {
-        // Guard: skip if quote id is missing (FK safety)
-        if (!quote || !quote.id) return;
-        if (!insertedQuoteIds.has(quote.id)) return;
-        if (quote.sections) {
-          quote.sections.forEach((section: any, sectionIndex: number) => {
-            if (section.items) {
-              section.items.forEach((item: any, itemIndex: number) => {
-                // Use item.id if available, otherwise generate unique ID
-                const itemId = item.id || `${quote.id}-s${sectionIndex}-i${itemIndex}-${globalItemIndex}`;
-                allItems.push({
-                  id: itemId,
-                  user_id: user.data.user!.id,
-                  quote_id: quote.id,
-                  name: item.description,
-                  description: item.description,
-                  quantity: item.quantity || 1,
-                  unit_price: item.unitPrice || 0,
-                  total_price: (item.unitPrice || 0) * (item.quantity || 1),
-                  sort_order: globalItemIndex,
-                });
-                globalItemIndex++;
-              });
-            }
-          });
-        }
-      });
-
-      if (allItems.length > 0) {
-        const { error: itemsError } = await client.from('quote_items').upsert(allItems, { onConflict: 'user_id,id' });
-        if (itemsError) throw toError(itemsError);
-      }
-    }
-  }
-
-  static async saveSettings(settings: AppSettings): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    const settingsData = {
-      user_id: user.data.user!.id,
-      language: settings.language,
-      theme: JSON.stringify(settings.theme),
-      currency: settings.currency,
-      google_api_key: settings.googleApiKey,
-      google_model: settings.googleModel,
-      settings_json: settings,
-    };
-
-    const { error } = await client.from('user_settings').upsert(settingsData);
-    if (error) throw toError(error);
-  }
-
-  static async saveWorkSessions(sessions: any[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('work_sessions').delete().neq('id', 'dummy');
-
-    if (sessions.length > 0) {
-      const sessionsWithUserId = sessions.map(s => ({
-        // Explicitly map ONLY the fields that exist in the DB schema
-        id: s.id,
-        user_id: user.data.user!.id,
-        task_id: s.taskId,
-        project_id: s.projectId,
-        // Handle both Date objects and potential ISO strings, converting empty strings to null
-        start_time: (s.startTime && s.startTime !== '')
-          ? (s.startTime instanceof Date ? s.startTime.toISOString() : s.startTime)
-          : null,
-        end_time: (s.endTime && s.endTime !== '')
-          ? (s.endTime instanceof Date ? s.endTime.toISOString() : s.endTime)
-          : null,
-        duration_minutes: s.durationMinutes || 0,
-        // Do NOT spread ...s here to avoid sending camelCase props (endTime, startTime) that don't exist in DB
-      }));
-
-      const { error } = await client.from('work_sessions').upsert(sessionsWithUserId, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  // Save collaborators
-  static async saveCollaborators(collaborators: any[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('collaborators').delete().neq('id', 'dummy');
-
-    if (collaborators.length > 0) {
-      // Deduplicate collaborators by ID
-      const uniqueCollaborators = Array.from(new Map(collaborators.map(c => [c.id, c])).values());
-
-      const data = uniqueCollaborators.map(c => {
-        const { id, name, email, phone, role, rate, notes, ...extraData } = c;
-        return {
-          id, user_id: user.data.user!.id,
-          name: encrypt(name || ''),
-          email: encrypt(email || ''),
-          phone: encrypt(phone || ''),
-          role, rate,
-          notes: encrypt(notes || ''),
-          collaborator_data: extraData,
-        };
-      });
-      const { error } = await client.from('collaborators').upsert(data, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  // Save collaborator quotes
-  static async saveCollaboratorQuotes(quotes: any[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('collaborator_quotes').delete().neq('id', 'dummy');
-
-    if (quotes.length > 0) {
-      const data = quotes.map(q => {
-        const { id, collaboratorId, taskId, status, total, ...extraData } = q;
-        return {
-          id, user_id: user.data.user!.id,
-          collaborator_id: collaboratorId, task_id: taskId, status, total_amount: total || 0,
           quote_data: extraData,
         };
-      });
-      const { error } = await client.from('collaborator_quotes').upsert(data, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  // Save categories
-  static async saveCategories(categories: any[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('categories').delete().neq('id', 'dummy');
-
-    if (categories.length > 0) {
-      const data = categories.map(c => {
+      }),
+      quote_items: allQuoteItems,
+      collaborator_quotes: ((appData as any).collaboratorQuotes || []).map((cq: any) => {
+        const { id, collaboratorId, taskId, status, total, ...extraData } = cq;
+        return {
+          id,
+          collaborator_id: collaboratorId || null,
+          task_id: taskId || null,
+          status: status || extraData.paymentStatus || null,
+          total_amount: total || 0,
+          quote_data: extraData,
+        };
+      }),
+      user_settings: [
+        {
+          language: appData.appSettings?.language || 'en',
+          theme: JSON.stringify(appData.appSettings?.theme || { primary: '#6366f1', accent: '#8b5cf6' }),
+          currency: appData.appSettings?.currency || 'VND',
+          google_api_key: appData.appSettings?.googleApiKey || '',
+          google_model: appData.appSettings?.googleModel || 'gemini-2.5-flash',
+          settings_json: appData.appSettings || {},
+        },
+      ],
+      work_sessions: (appData.workSessions || []).map((s: any) => ({
+        id: s.id,
+        task_id: s.taskId || null,
+        project_id: s.projectId || null,
+        start_time: s.startTime instanceof Date ? s.startTime.toISOString() : s.startTime,
+        end_time: s.endTime instanceof Date ? s.endTime.toISOString() : s.endTime,
+        duration_minutes: s.durationMinutes || 0,
+        description: s.description || null,
+      })),
+      collaborators: ((appData as any).collaborators || []).map((c: any) => {
+        const { id, name, email, phone, role, rate, notes, ...extraData } = c;
+        return {
+          id,
+          name: name || '',
+          email: email || '',
+          phone: phone || '',
+          role: role || null,
+          rate: rate || null,
+          notes: notes || '',
+          collaborator_data: extraData,
+        };
+      }),
+      categories: ((appData as any).categories || []).map((c: any) => {
         const { id, name, color, icon, ...extraData } = c;
         return {
-          id, user_id: user.data.user!.id, name, color, icon,
+          id,
+          name: name || '',
+          color: color || null,
+          icon: icon || null,
           category_data: extraData,
         };
-      });
-      const { error } = await client.from('categories').upsert(data, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  // Save quote templates
-  static async saveQuoteTemplates(templates: any[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('quote_templates').delete().neq('id', 'dummy');
-
-    if (templates.length > 0) {
-      const data = templates.map(t => {
+      }),
+      quote_templates: ((appData as any).quoteTemplates || []).map((t: any) => {
         const { id, name, description, ...extraData } = t;
         return {
-          id, user_id: user.data.user!.id, name, description,
+          id,
+          name: name || '',
+          description: description || '',
           template_data: extraData,
         };
-      });
-      const { error } = await client.from('quote_templates').upsert(data, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  // Save notes
-  static async saveNotes(notes: any[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('notes').delete().neq('id', 'dummy');
-
-    if (notes.length > 0) {
-      const data = notes.map(n => {
+      }),
+      notes: ((appData as any).notes || []).map((n: any) => {
         const { id, title, content, color, position, ...extraData } = n;
+        const resolvedContent = content || extraData.text || '';
         return {
-          id, user_id: user.data.user!.id,
-          title: encrypt(title || ''),
-          content: encrypt(content || ''),
-          color, position,
-          note_data: extraData,
+          id: id !== undefined && id !== null ? String(id) : undefined,
+          title: title || '',
+          content: resolvedContent,
+          color: color || null,
+          position: position || null,
+          note_data: { ...extraData, id, text: extraData.text ?? resolvedContent },
         };
-      });
-      const { error } = await client.from('notes').upsert(data, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  // Save events
-  static async saveEvents(events: any[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('events').delete().neq('id', 'dummy');
-
-    if (events.length > 0) {
-      const data = events.map(e => {
+      }),
+      events: ((appData as any).events || []).map((e: any) => {
         const { id, name, startTime, endTime, taskIds, color, icon, notes, ...extraData } = e;
         return {
-          id, user_id: user.data.user!.id,
-          name: encrypt(name || ''),
-          start_time: startTime, end_time: endTime, task_ids: taskIds,
-          color, icon,
-          notes: encrypt(notes || ''),
+          id,
+          name: name || '',
+          start_time: startTime instanceof Date ? startTime.toISOString() : (startTime || null),
+          end_time: endTime instanceof Date ? endTime.toISOString() : (endTime || null),
+          task_ids: taskIds || [],
+          color: color || null,
+          icon: icon || null,
+          notes: notes || '',
           event_data: extraData,
         };
-      });
-      const { error } = await client.from('events').upsert(data, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  // Save fixed costs
-  static async saveFixedCosts(costs: any[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('fixed_costs').delete().neq('id', 'dummy');
-
-    if (costs.length > 0) {
-      const data = costs.map(c => {
-        const { id, name, amount, frequency, category, isActive, startDate, endDate, createdAt, updatedAt, ...extraData } = c;
+      }),
+      fixed_costs: ((appData as any).fixedCosts || []).map((fc: any) => {
+        const { id, name, amount, frequency, category, isActive, ...extraData } = fc;
         return {
-          id, user_id: user.data.user!.id,
-          name: encrypt(name || ''),
-          amount, frequency, category,
-          is_active: isActive ?? true,
-          cost_data: {
-            ...extraData,
-            startDate,
-            endDate,
-            createdAt,
-            updatedAt,
-          },
+          id,
+          name: name || '',
+          amount: amount || 0,
+          frequency: frequency || 'monthly',
+          category: category || null,
+          is_active: isActive === false ? 0 : 1,
+          cost_data: extraData,
         };
-      });
-      const { error } = await client.from('fixed_costs').upsert(data, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
-  }
-
-  // Save expenses
-  static async saveExpenses(expenses: any[]): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    await client.from('expenses').delete().neq('id', 'dummy');
-
-    if (expenses.length > 0) {
-      const data = expenses.map(e => {
+      }),
+      expenses: ((appData as any).expenses || []).map((e: any) => {
         const { id, name, amount, date, category, projectId, taskId, notes, ...extraData } = e;
         return {
-          id, user_id: user.data.user!.id,
-          name: encrypt(name || ''),
-          amount, date, category,
-          project_id: projectId, task_id: taskId,
-          notes: encrypt(notes || ''),
+          id,
+          name: name || '',
+          amount: amount || 0,
+          date: date instanceof Date ? date.toISOString() : (date || null),
+          category: category || null,
+          project_id: projectId || null,
+          task_id: taskId || null,
+          notes: notes || '',
           expense_data: extraData,
         };
-      });
-      const { error } = await client.from('expenses').upsert(data, { onConflict: 'user_id,id' });
-      if (error) throw toError(error);
-    }
+      }),
+      ai_analyses: ((appData as any).aiAnalyses || []).map((a: any) => ({
+        id: a.id,
+        timestamp: a.timestamp,
+        analysis: a.analysis,
+      })),
+      ai_productivity_analyses: ((appData as any).aiProductivityAnalyses || []).map((ap: any) => ({
+        id: ap.id,
+        type: ap.type || 'productivity',
+        result: ap.result || ap,
+        analysis_data: ap,
+      })),
+    };
+
+    await postCollections(collections, isRestore ? 'restore' : 'replace');
+    notifyDataCommitted(Object.keys(collections));
   }
 
-  // Save entire app data (for backup restore or normal save)
-  // isRestore: when true, clears existing data and remaps all IDs (for restoring backups)
-  // forceWrite: when true, ignored (kept for API compatibility)
-  // Save entire app data (for backup restore or normal save)
-  // isRestore: when true, clears existing data and remaps all IDs (for restoring backups)
-  // forceWrite: when true, ignored (kept for API compatibility)
-  static async saveAppData(appData: AppData, forceWrite = false, isRestore = false): Promise<void> {
-    console.log('📦 saveAppData called:', {
-      forceWrite,
-      isRestore,
-      hasClients: appData.clients?.length,
-      hasTasks: appData.tasks?.length
-    });
-
-    const client = this.client;
-    const { data: { user }, error: authError } = await client.auth.getUser();
-
-    if (authError) {
-      console.error('Auth error:', authError);
-      throw new Error(`Authentication error: ${authError.message}`);
-    }
-
-    if (!user) {
-      console.error('No authenticated user found');
-      throw new Error('User not authenticated. Please log in to save data.');
-    }
-
-    console.log('👤 Saving data for user:', user.id);
-
-    try {
-      // Only clear and remap when restoring from backup
-      if (isRestore) {
-        // IMPORTANT: Clear relevant tables first to ensure clean state
-        await this.clearAllUserData();
-
-        // With composite primary keys (user_id, id), each user has their own namespace
-        // So we can safely keep original IDs from backup without conflicts
-        console.log('🔄 Restoring data with original IDs (composite PK ensures isolation)');
-
-        // Step 1: Save base entities first (no foreign key dependencies)
-        await Promise.all([
-          this.saveClients(appData.clients || []),
-          this.saveCollaborators((appData as any).collaborators || []),
-          this.saveCategories((appData as any).categories || []),
-          this.saveSettings(appData.appSettings || {} as AppSettings),
-        ]);
-
-        // Step 2: Save entities that depend on clients/collaborators
-        await Promise.all([
-          this.saveProjects(appData.projects || []),
-          this.saveQuoteTemplates((appData as any).quoteTemplates || []),
-        ]);
-
-        // Step 3: Save entities that depend on projects
-        await Promise.all([
-          this.saveTasks(appData.tasks || []),
-          this.saveQuotes(appData.quotes || []),
-        ]);
-
-        // Step 4: Save entities that depend on tasks/quotes
-        await Promise.all([
-          this.saveWorkSessions(appData.workSessions || []),
-          this.saveCollaboratorQuotes((appData as any).collaboratorQuotes || []),
-          this.saveNotes((appData as any).notes || []),
-          this.saveEvents((appData as any).events || []),
-          this.saveFixedCosts((appData as any).fixedCosts || []),
-          this.saveExpenses((appData as any).expenses || []),
-        ]);
-
-        console.log('✅ All restore data saved to Supabase successfully');
-      } else {
-        // Normal save operation (no clearing, no ID remapping)
-        // Use upsert to update existing records
-        await Promise.all([
-          this.saveClients(appData.clients || []),
-          this.saveCollaborators((appData as any).collaborators || []),
-          this.saveCategories((appData as any).categories || []),
-          this.saveSettings(appData.appSettings || {} as AppSettings),
-        ]);
-
-        await Promise.all([
-          this.saveProjects(appData.projects || []),
-          this.saveQuoteTemplates((appData as any).quoteTemplates || []),
-        ]);
-
-        await Promise.all([
-          this.saveTasks(appData.tasks || []),
-          this.saveQuotes(appData.quotes || []),
-        ]);
-
-        await Promise.all([
-          this.saveWorkSessions(appData.workSessions || []),
-          this.saveCollaboratorQuotes((appData as any).collaboratorQuotes || []),
-          this.saveNotes((appData as any).notes || []),
-          this.saveEvents((appData as any).events || []),
-          this.saveFixedCosts((appData as any).fixedCosts || []),
-          this.saveExpenses((appData as any).expenses || []),
-        ]);
-
-        console.log('✅ All data saved to Supabase successfully');
-      }
-    } catch (err) {
-      console.error('Supabase save error:', err);
-      throw new Error(`Failed to save data: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  // Clear ALL user data from Supabase
+  // 17. Full User Data Wipe
   static async clearAllUserData(): Promise<void> {
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
+    const res = await authFetch('/api/data', {
+      method: 'DELETE',
+    });
 
-    console.log('🧹 Starting full data wipe for user:', user.data.user.id);
-
-    // Execute deletes in parallel batches to speed up
-    // Order matters slightly for foreign keys if ON DELETE CASCADE isn't set, 
-    // but usually with RLS andCASCADE it handles itself. 
-    // Safe bet: delete leaf nodes first.
-
-    const tables = [
-      'tasks', 'work_sessions', 'collaborator_quotes',
-      'notes', 'events', 'expenses', 'fixed_costs',
-      'projects', 'quotes', 'quote_templates',
-      'clients', 'categories', 'collaborators',
-      'app_settings'
-    ];
-
-    // We can try Promise.all but Supabase limiting might be an issue. 
-    // Sequential batches is safer.
-
-    for (const table of tables) {
-      try {
-        await client.from(table).delete().neq('id', 'dummy'); // Delete all rows visible to user
-      } catch (e) {
-        console.warn(`Failed to clear table ${table}`, e);
-      }
+    if (!res.ok) {
+      const errorBody = await res.json().catch(() => ({}));
+      throw new Error(errorBody.error || `HTTP ${res.status}: Failed to clear user data`);
     }
+
+    notifyDataCommitted([
+      'clients', 'projects', 'tasks', 'quotes', 'quote_items',
+      'work_sessions', 'collaborators', 'collaborator_quotes', 'categories',
+      'quote_templates', 'notes', 'events', 'fixed_costs', 'expenses',
+      'ai_analyses', 'user_settings',
+    ]);
   }
 
-  static subscribeToChanges(callback: () => void) {
-    const client = this.client;
-    const channels: any[] = [];
+  // 18. Cross-Tab Subscription via BroadcastChannel
+  static subscribeToChanges(callback: () => void): () => void {
+    if (typeof window === 'undefined' || !('BroadcastChannel' in window)) {
+      return () => {};
+    }
 
-    const tables = ['clients', 'projects', 'tasks', 'quotes', 'user_settings', 'work_sessions'];
-
-    tables.forEach(table => {
-      const channel = client
-        .channel(`realtime:${table}`)
-        .on('postgres_changes', { event: '*', schema: 'public', table }, () => {
+    let channel: BroadcastChannel | null = null;
+    try {
+      channel = new BroadcastChannel('ff-data');
+      channel.onmessage = (event) => {
+        // Ignore messages originating from the current browser tab to prevent self-invalidation races
+        if (
+          event.data?.channel === 'ff-data' &&
+          event.data?.type === 'MUTATION_COMMITTED' &&
+          event.data?.tabId !== TAB_ID
+        ) {
           callback();
-        })
-        .subscribe();
-
-      channels.push(channel);
-    });
+        }
+      };
+    } catch (err) {
+      console.warn('[ff-data] Failed to subscribe:', err);
+      return () => {};
+    }
 
     return () => {
-      channels.forEach(channel => client.removeChannel(channel));
+      if (channel) {
+        channel.close();
+      }
     };
-  }
-  // Save single AI analysis
-  static async saveAIAnalysis(analysis: AIAnalysis): Promise<void> {
-
-    const client = this.client;
-    const user = await client.auth.getUser();
-    if (!user.data.user) throw new Error('User not authenticated');
-
-    const data = {
-      id: analysis.id,
-      user_id: user.data.user.id,
-      timestamp: analysis.timestamp,
-      analysis: analysis.analysis
-    };
-
-    // We use insert because we want distinct history entries
-    // The trigger will limit to 10 latest
-    const { error } = await client.from('ai_analyses').insert(data);
-    if (error) throw toError(error);
   }
 }

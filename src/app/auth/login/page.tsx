@@ -39,7 +39,7 @@ export default function LoginPage() {
       localStorage.removeItem('remember-me');
     }
 
-    const { error } = await signIn(email, password);
+    const { error } = await signIn(email, password, rememberMe);
 
     if (error) {
       setError(error.message);
@@ -164,23 +164,25 @@ export default function LoginPage() {
 
         </CardContent>
 
-        <CardFooter className="flex flex-col space-y-4 w-full">
-          <div className="p-4 bg-muted/50 rounded-lg text-sm border border-border w-full">
-            <p className="font-semibold mb-2 text-center text-muted-foreground">For testing purposes</p>
-            <Button 
-              type="button"
-              variant="outline" 
-              size="sm" 
-              className="w-full text-xs font-mono"
-              onClick={() => {
-                setEmail('test@example.com');
-                setPassword('TestPassword123!');
-              }}
-            >
-              Use Test Account
-            </Button>
-          </div>
-        </CardFooter>
+        {process.env.NODE_ENV === 'development' && (
+          <CardFooter className="flex flex-col space-y-4 w-full">
+            <div className="p-4 bg-muted/50 rounded-lg text-sm border border-border w-full">
+              <p className="font-semibold mb-2 text-center text-muted-foreground">For testing purposes</p>
+              <Button 
+                type="button"
+                variant="outline" 
+                size="sm" 
+                className="w-full text-xs font-mono"
+                onClick={() => {
+                  setEmail('test@example.com');
+                  setPassword('TestPassword123!');
+                }}
+              >
+                Use Test Account
+              </Button>
+            </div>
+          </CardFooter>
+        )}
       </Card>
     </div >
   );

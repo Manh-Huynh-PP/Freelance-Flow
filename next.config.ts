@@ -35,9 +35,13 @@ const nextConfig: NextConfig = {
 
     const vercelAnalytics = 'https://va.vercel-scripts.com';
     const vercelLive = 'https://vercel.live';
+    const cloudflareInsights = 'https://static.cloudflareinsights.com';
+    const cloudflareBeacon = 'https://cloudflareinsights.com';
+    const googleAI = 'https://generativelanguage.googleapis.com';
+
     const cspValue = isDev
-      ? `default-src 'self'; script-src 'self' 'unsafe-eval' 'unsafe-inline' https://static.cloudflareinsights.com ${vercelAnalytics} ${vercelLive}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' ws: wss: https://generativelanguage.googleapis.com ${vercelAnalytics} ${process.env.NEXT_PUBLIC_SUPABASE_URL || ''}; frame-ancestors 'none'; base-uri 'self'`
-      : `default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://static.cloudflareinsights.com ${vercelAnalytics} ${vercelLive}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; style-src-elem 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' wss: data: blob: https://generativelanguage.googleapis.com ${vercelAnalytics} ${process.env.NEXT_PUBLIC_SUPABASE_URL || ''}; frame-ancestors 'none'; base-uri 'self'`;
+      ? `default-src 'self'; script-src 'self' 'unsafe-eval' 'unsafe-inline' ${cloudflareInsights} ${vercelAnalytics} ${vercelLive}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' ws: wss: ${googleAI} ${cloudflareBeacon} ${vercelAnalytics}; frame-ancestors 'none'; base-uri 'self'`
+      : `default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' ${cloudflareInsights} ${vercelAnalytics} ${vercelLive}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; style-src-elem 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' wss: data: blob: ${googleAI} ${cloudflareBeacon} ${vercelAnalytics}; frame-ancestors 'none'; base-uri 'self'`;
 
     return [
       {

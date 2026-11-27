@@ -50,3 +50,5 @@ supabase-shares-schema.sql
 supabase-schema.sql
 supabase/schema.sql
 .agents/*
+.vercel
+.env*.local

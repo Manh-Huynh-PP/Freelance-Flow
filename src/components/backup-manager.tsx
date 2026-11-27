@@ -292,33 +292,46 @@ export function BackupManager() {
 
   return (
     <div className="space-y-4">
-      {/* Sync Status Card */}
+      {/* Sync Status Card - Modernized for Cloudflare D1 Zero-Trust */}
       <Card>
         <CardHeader className="pb-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <div className={`w-10 h-10 rounded-full flex items-center justify-center ${syncStatus === 'cloud' ? 'bg-green-100 dark:bg-green-900' :
-                'bg-gray-100 dark:bg-gray-800'
-                }`}>
+              <div
+                className={`w-10 h-10 rounded-full flex items-center justify-center ${
+                  syncStatus === 'cloud'
+                    ? 'bg-orange-100 dark:bg-orange-950/40 text-orange-600 dark:text-orange-400'
+                    : 'bg-muted text-muted-foreground'
+                }`}
+              >
                 {syncStatus === 'cloud' ? (
-                  <Cloud className="w-5 h-5 text-green-600 dark:text-green-400" />
+                  <Cloud className="w-5 h-5" />
                 ) : (
-                  <CloudOff className="w-5 h-5 text-gray-500" />
+                  <CloudOff className="w-5 h-5" />
                 )}
               </div>
               <div>
                 <CardTitle className="text-base flex items-center gap-2">
-                  {syncStatus === 'cloud' ? 'Synced with Supabase' :
-                    'Not Connected'}
+                  {syncStatus === 'cloud'
+                    ? lang === 'vi'
+                      ? 'Đã đồng bộ Cloudflare D1'
+                      : 'Synced with Cloudflare D1'
+                    : lang === 'vi'
+                    ? 'Chưa kết nối Cloud'
+                    : 'Not Connected'}
                   {syncStatus === 'cloud' && (
-                    <Badge variant="outline" className="text-green-600 border-green-600">
-                      <CheckCircle2 className="w-3 h-3 mr-1" /> Live
+                    <Badge variant="outline" className="text-orange-600 border-orange-500/30 bg-orange-50/50 dark:bg-orange-950/20">
+                      <CheckCircle2 className="w-3 h-3 mr-1" /> Zero-Trust Live
                     </Badge>
                   )}
                 </CardTitle>
                 <CardDescription>
                   {syncStatus === 'cloud'
-                    ? `Data synced to cloud for ${user?.email}`
+                    ? lang === 'vi'
+                      ? `Dữ liệu được lưu trữ bảo mật qua Cloudflare D1 cho ${user?.email}`
+                      : `Data securely synced via Cloudflare D1 server proxy for ${user?.email}`
+                    : lang === 'vi'
+                    ? 'Đăng nhập để tự động lưu và đồng bộ dữ liệu trên đám mây'
                     : 'Sign in to sync your data across devices'}
                 </CardDescription>
               </div>

@@ -388,21 +388,36 @@ function DashboardDataProvider({ children }: { children: ReactNode }) {
             // If we have an updated sections payload, update the linked quote's sections and total
             const targetTask = (newPrev.tasks || []).find((t: Task) => t.id === idToEdit);
             if (targetTask) {
-                // Update main quote sections and columns when provided
-                if ((values as any).sections && targetTask.quoteId) {
-                    newPrev.quotes = (newPrev.quotes || []).map((q: Quote) => {
-                        if (q.id !== targetTask.quoteId) return q;
-                        const secs = Array.isArray((values as any).sections) ? (values as any).sections : q.sections || [];
-                        const total = secs.reduce((acc: number, s: any) => {
-                            const sumItems = (s.items || []).reduce((ai: number, it: any) => {
-                                const qty = (it.quantity || 1);
-                                const price = Number(it.unitPrice || 0);
-                                return ai + (price * qty);
+                // Update main quote sections and columns when provided, or create a new quote if missing
+                if ((values as any).sections) {
+                    const hasExistingQuote =
+                        !!targetTask.quoteId &&
+                        (newPrev.quotes || []).some((q: Quote) => q.id === targetTask.quoteId);
+                    if (hasExistingQuote) {
+                        newPrev.quotes = (newPrev.quotes || []).map((q: Quote) => {
+                            if (q.id !== targetTask.quoteId) return q;
+                            const secs = Array.isArray((values as any).sections) ? (values as any).sections : q.sections || [];
+                            const total = secs.reduce((acc: number, s: any) => {
+                                const sumItems = (s.items || []).reduce((ai: number, it: any) => {
+                                    const qty = (it.quantity || 1);
+                                    const price = Number(it.unitPrice || 0);
+                                    return ai + (price * qty);
+                                }, 0);
+                                return acc + sumItems;
                             }, 0);
-                            return acc + sumItems;
-                        }, 0);
-                        return { ...q, sections: secs, total, columns: quoteColumns ?? q.columns, grandTotalFormula: (values as any).grandTotalFormula ?? q.grandTotalFormula };
-                    });
+                            return { ...q, sections: secs, total, columns: quoteColumns ?? q.columns, grandTotalFormula: (values as any).grandTotalFormula ?? q.grandTotalFormula };
+                        });
+                    } else if (Array.isArray((values as any).sections) && (values as any).sections.length > 0) {
+                        const createdQuote = createQuoteFromSections(
+                            (values as any).sections,
+                            quoteColumns,
+                            (values as any).grandTotalFormula
+                        );
+                        newPrev.quotes = [...(newPrev.quotes || []), createdQuote];
+                        newPrev.tasks = (newPrev.tasks || []).map((t: Task) =>
+                            t.id === idToEdit ? { ...t, quoteId: createdQuote.id } : t
+                        );
+                    }
                 } else if (quoteColumns && targetTask.quoteId) {
                     newPrev.quotes = (newPrev.quotes || []).map((q: Quote) => q.id === targetTask.quoteId ? { ...q, columns: quoteColumns } : q);
                 }
@@ -476,7 +491,10 @@ function DashboardDataProvider({ children }: { children: ReactNode }) {
                     if (validCollabEntries.length > 0) {
                         // Always use the latest mappings from newPrev after potential removals above
                         const currentTask = (newPrev.tasks || []).find((t: Task) => t.id === idToEdit) as Task | undefined;
-                        const currentMappings = (currentTask?.collaboratorQuotes || []) as Array<{ collaboratorId: string; quoteId: string }>;
+                        const existingCqIds = new Set((newPrev.collaboratorQuotes || []).map((cq: any) => cq.id));
+                        // Filter out any orphaned mappings whose quoteId does not exist in collaboratorQuotes
+                        const currentMappings = ((currentTask?.collaboratorQuotes || []) as Array<{ collaboratorId: string; quoteId: string }>)
+                            .filter(m => existingCqIds.has(m.quoteId));
                         const currentIdMappings = currentMappings.filter(m => !!m.collaboratorId && m.collaboratorId.trim() !== '');
                         const currentDraftMappings = currentMappings.filter(m => !m.collaboratorId || m.collaboratorId.trim() === '');
 
@@ -526,7 +544,8 @@ function DashboardDataProvider({ children }: { children: ReactNode }) {
                                 // Link the quote to the task and update collaboratorIds
                                 newPrev.tasks = newPrev.tasks.map((t: Task) => {
                                     if (t.id !== idToEdit) return t;
-                                    const updatedMappings = [...(t.collaboratorQuotes || []), { collaboratorId: entry.collaboratorId, quoteId: created.id }];
+                                    const cleanMappings = (t.collaboratorQuotes || []).filter(m => m.collaboratorId !== entry.collaboratorId || existingCqIds.has(m.quoteId));
+                                    const updatedMappings = [...cleanMappings, { collaboratorId: entry.collaboratorId, quoteId: created.id }];
                                     const updatedCollaboratorIds = Array.from(new Set([...(t.collaboratorIds || []), entry.collaboratorId]));
                                     return { ...t, collaboratorQuotes: updatedMappings, collaboratorIds: updatedCollaboratorIds } as Task;
                                 });

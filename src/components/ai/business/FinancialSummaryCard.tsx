@@ -47,6 +47,10 @@ import {
   calculateFixedCostDetails
 } from '@/ai/analytics/business-intelligence-helpers';
 import { FixedCostsCard } from '@/components/ai/business/FixedCostsCard';
+import {
+  calculateFixedCostsBreakdown,
+  getFixedCostStatus,
+} from '@/lib/helpers/fixed-cost-calculator';
 
 interface TaskDetail {
   id: string;
@@ -100,99 +104,6 @@ export function FinancialSummaryCard({ summary, currency = 'USD', locale, taskDe
 
   const fixedCosts = appData?.fixedCosts || [];
 
-  // Calculate fixed costs for the selected period
-  const totalFixedCosts = useMemo(() => {
-    if (!appData?.fixedCosts || appData.fixedCosts.length === 0) return 0;
-
-    let fromDate: Date | undefined;
-    let toDate: Date | undefined;
-    if (period === 'all') {
-      fromDate = undefined; toDate = undefined;
-    } else if (period === 'week') {
-      const anchor = new Date(weekDate);
-      const start = new Date(anchor);
-      const day = start.getDay();
-      const diff = (day + 6) % 7; // Monday
-      start.setDate(start.getDate() - diff);
-      start.setHours(0, 0, 0, 0);
-      const end = new Date(start);
-      end.setDate(end.getDate() + 6);
-      end.setHours(23, 59, 59, 999);
-      fromDate = start; toDate = end;
-    } else if (period === 'month') {
-      const [y, m] = monthValue.split('-').map(Number);
-      fromDate = new Date(y, (m || 1) - 1, 1);
-      toDate = new Date(y, (m || 1), 0);
-    } else {
-      fromDate = new Date(yearValue, 0, 1);
-      toDate = new Date(yearValue, 11, 31);
-    }
-
-    const rangeDays = fromDate && toDate ? (Math.ceil((toDate.getTime() - fromDate.getTime()) / (1000 * 60 * 60 * 24)) + 1) : undefined;
-
-    return appData.fixedCosts.reduce((total: number, cost: FixedCost) => {
-      if (!cost.isActive) return total;
-      const startDate = new Date(cost.startDate);
-      const endDate = cost.endDate ? new Date(cost.endDate) : null;
-
-      // All-time: approximate across active period
-      if (!fromDate || !toDate) {
-        switch (cost.frequency) {
-          case 'once': return total + cost.amount;
-          case 'weekly': {
-            const until = endDate && endDate < now ? endDate : now;
-            const days = Math.max(0, Math.ceil((until.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24)) + 1);
-            return total + cost.amount * (days / 7);
-          }
-          case 'monthly': {
-            const until = endDate && endDate < now ? endDate : now;
-            const months = (until.getFullYear() - startDate.getFullYear()) * 12 + (until.getMonth() - startDate.getMonth()) + 1;
-            return total + cost.amount * Math.max(0, months);
-          }
-          case 'yearly': {
-            const until = endDate && endDate < now ? endDate : now;
-            const years = (until.getFullYear() - startDate.getFullYear()) + 1;
-            return total + cost.amount * Math.max(0, years);
-          }
-        }
-      }
-
-      // Bounded period overlap check
-      if ((fromDate && startDate > toDate!) || (endDate && fromDate && endDate < fromDate)) return total;
-
-      let dailyRate = 0;
-      let overlapDays = 0;
-
-      // Calculate overlap for recurring costs
-      // For costs without endDate: use the end of selected range (allows annual costs to continue)
-      const effEndDate = endDate || toDate || now;
-      const overlapStart = new Date(Math.max(startDate.getTime(), fromDate!.getTime()));
-      const overlapEnd = new Date(Math.min(effEndDate.getTime(), toDate!.getTime()));
-      if (overlapEnd >= overlapStart) {
-        overlapDays = Math.ceil((overlapEnd.getTime() - overlapStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-      }
-
-      switch (cost.frequency) {
-        case 'weekly': dailyRate = cost.amount / 7; break;
-        case 'monthly': dailyRate = cost.amount / 30.44; break;
-        case 'yearly': dailyRate = cost.amount / 365.25; break;
-        case 'once':
-          // NEW LOGIC: If endDate is defined, prorate over the period
-          if (endDate) {
-            const costTotalDays = Math.ceil((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-            const onceDaily = cost.amount / costTotalDays;
-            return total + (onceDaily * overlapDays);
-          } else {
-            // No endDate: only count if startDate is in range
-            if (fromDate && toDate && startDate >= fromDate && startDate <= toDate) return total + cost.amount;
-            return total;
-          }
-      }
-      const costForRange = dailyRate * overlapDays;
-      return total + costForRange;
-    }, 0);
-  }, [appData?.fixedCosts, period, weekDate, monthValue, yearValue]);
-
   // Derive dateRange from selected period and anchors
   const selectedRange = useMemo(() => {
     if (period === 'all') {
@@ -208,20 +119,34 @@ export function FinancialSummaryCard({ summary, currency = 'USD', locale, taskDe
       const end = new Date(start);
       end.setDate(end.getDate() + 6);
       end.setHours(23, 59, 59, 999);
-      end.setHours(23, 59, 59, 999);
       return { from: start, to: end };
     }
     if (period === 'month') {
       const [y, m] = monthValue.split('-').map(Number);
       const from = new Date(y, (m || 1) - 1, 1);
+      from.setHours(0, 0, 0, 0);
       const to = new Date(y, (m || 1), 0);
+      to.setHours(23, 59, 59, 999);
       return { from, to };
     }
     // year
     const from = new Date(yearValue, 0, 1);
+    from.setHours(0, 0, 0, 0);
     const to = new Date(yearValue, 11, 31);
+    to.setHours(23, 59, 59, 999);
     return { from, to };
   }, [period, weekDate, monthValue, yearValue]);
+
+  // Calculate fixed costs for the selected period using unified calendar-exact calculator
+  const fixedCostBreakdown = useMemo(
+    () => calculateFixedCostsBreakdown(fixedCosts, selectedRange),
+    [fixedCosts, selectedRange]
+  );
+  const totalFixedCosts = fixedCostBreakdown.total;
+  const activeFixedCostCount = useMemo(
+    () => fixedCosts.filter((c: FixedCost) => getFixedCostStatus(c) === 'active').length,
+    [fixedCosts]
+  );
 
   // Notify parent of range changes
   React.useEffect(() => {
@@ -252,11 +177,11 @@ export function FinancialSummaryCard({ summary, currency = 'USD', locale, taskDe
     return Array.isArray(result) ? result : result.fixedCostItems || [];
   }, [appData, selectedRange]);
 
-  const frequencyLabels = {
-    once: 'One time',
-    weekly: 'Weekly',
-    monthly: 'Monthly',
-    yearly: 'Yearly'
+  const frequencyLabels: Record<string, string> = {
+    once: T.frequencyOnce || 'One time',
+    weekly: T.frequencyWeekly || 'Weekly',
+    monthly: T.frequencyMonthly || 'Monthly',
+    yearly: T.frequencyYearly || 'Yearly'
   };
 
   const handleCardClick = (type: 'revenue' | 'costs' | 'future-revenue' | 'lost-revenue' | 'fixed-costs') => {
@@ -595,7 +520,9 @@ export function FinancialSummaryCard({ summary, currency = 'USD', locale, taskDe
               >
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-2">
-                    <p className="text-sm font-medium text-purple-700 dark:text-purple-300">Fixed Costs</p>
+                    <p className="text-sm font-medium text-purple-700 dark:text-purple-300">
+                      {T.fixedCosts || 'Fixed Costs'}
+                    </p>
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <HelpCircle className="w-3 h-3 text-purple-600 cursor-help" />
@@ -613,7 +540,14 @@ export function FinancialSummaryCard({ summary, currency = 'USD', locale, taskDe
                   </div>
                 </div>
                 <h4 className="text-lg font-bold text-purple-800 dark:text-purple-200 break-all">{formatCurrency(totalFixedCosts)}</h4>
-                <p className="text-xs text-purple-600 dark:text-purple-400 mt-1">For selected period</p>
+                <p className="text-xs text-purple-600 dark:text-purple-400 mt-1">
+                  {T.forSelectedPeriod || 'For selected period'}
+                  {activeFixedCostCount > 0 && (
+                    <span className="ml-1 opacity-80">
+                      ({(T.activeItemsCount || '{count} active').replace('{count}', String(activeFixedCostCount))})
+                    </span>
+                  )}
+                </p>
               </div>
             </div>
           </CardContent>
@@ -633,7 +567,7 @@ export function FinancialSummaryCard({ summary, currency = 'USD', locale, taskDe
                 {dialogType === 'costs' && 'Cost Details'}
                 {dialogType === 'future-revenue' && (T.futureRevenue || 'Future Revenue')}
                 {dialogType === 'lost-revenue' && (T.lostRevenue || 'Lost Revenue')}
-                {dialogType === 'fixed-costs' && 'Fixed Costs Management'}
+                {dialogType === 'fixed-costs' && (T.fixedCostsManagement || 'Fixed Costs Management')}
               </DialogTitle>
             </DialogHeader>
 
@@ -703,11 +637,11 @@ export function FinancialSummaryCard({ summary, currency = 'USD', locale, taskDe
                         </div>
                         <div className="grid grid-cols-2 gap-4 text-xs">
                           <div className="flex justify-between">
-                            <span className="text-red-600 dark:text-red-400">Fixed Costs:</span>
+                            <span className="text-red-600 dark:text-red-400">{T.fixedCosts || 'Fixed Costs'}:</span>
                             <span className="font-medium text-gray-800 dark:text-gray-200">{formatCurrency(totalFixedCosts)}</span>
                           </div>
                           <div className="flex justify-between">
-                            <span className="text-red-600 dark:text-red-400">Collaborator Costs:</span>
+                            <span className="text-red-600 dark:text-red-400">{T.collaboratorCostsLabel || 'Collaborator Costs'}:</span>
                             <span className="font-medium text-gray-800 dark:text-gray-200">{formatCurrency(costs - totalFixedCosts)}</span>
                           </div>
                         </div>
@@ -718,7 +652,7 @@ export function FinancialSummaryCard({ summary, currency = 'USD', locale, taskDe
                     {viewFixedCostDetails.length > 0 && (
                       <details className="space-y-2">
                         <summary className="cursor-pointer text-sm font-medium text-gray-800 dark:text-gray-200 border-b border-red-200 dark:border-red-700 pb-1 hover:text-gray-900 dark:hover:text-gray-100 transition-colors">
-                          Fixed Costs ({viewFixedCostDetails.length} items)
+                          {T.fixedCosts || 'Fixed Costs'} ({viewFixedCostDetails.length} {viewFixedCostDetails.length === 1 ? (T.fixedCostItem || 'item') : (T.fixedCostItems || 'items')})
                         </summary>
                         <div className="space-y-2 mt-2">
                           {viewFixedCostDetails.map((cost) => (
@@ -729,9 +663,7 @@ export function FinancialSummaryCard({ summary, currency = 'USD', locale, taskDe
                               <div className="flex-1">
                                 <h5 className="font-medium text-gray-800 dark:text-gray-200">{cost.name}</h5>
                                 <p className="text-sm text-gray-600 dark:text-gray-400">
-                                  {cost.frequency === 'once' ? 'One time' :
-                                    cost.frequency === 'weekly' ? 'Weekly' :
-                                      cost.frequency === 'monthly' ? 'Monthly' : 'Yearly'}
+                                  {frequencyLabels[cost.frequency] || cost.frequency}
                                 </p>
                               </div>
                               <Badge variant="outline" className="border-red-200 text-gray-800 dark:border-red-700 dark:text-gray-200">

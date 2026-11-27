@@ -3,6 +3,10 @@ import type { AppData, Task, Quote, CollaboratorQuote, Client, QuoteColumn } fro
 import { DateRange } from 'react-day-picker';
 import { i18n } from '@/lib/i18n';
 import { safeEval } from '@/lib/helpers/formula-parser';
+import {
+  calculateFixedCostsBreakdown,
+  calculateMonthlyFixedCostsMap,
+} from '@/lib/helpers/fixed-cost-calculator';
 
 // Helper: derive the "paid date" for a main quote.
 // Priority: explicit quote.paidDate -> earliest paid payment.date -> undefined
@@ -292,106 +296,8 @@ export function calculateFinancialSummary(appData: AppData, dateRange: { from?: 
     return sum + taskCollabCost;
   }, 0);
 
-  // Fixed costs for the selected date range (aligned with monthly overlap logic)
-  const calculateFixedCosts = () => {
-    if (!appData?.fixedCosts || appData.fixedCosts.length === 0) return 0;
-
-    const hasRange = !!(dateRange?.from && dateRange?.to);
-    const nowLocal = new Date();
-
-    const result = appData.fixedCosts.reduce((total, cost) => {
-      if (!cost.isActive) return total;
-
-      // Skip costs with invalid data
-      if (!cost.startDate || typeof cost.amount !== 'number' || isNaN(cost.amount)) {
-        console.warn(`⚠️ Skipping fixed cost "${cost.name}" due to invalid data (startDate: ${cost.startDate}, amount: ${cost.amount})`);
-        return total;
-      }
-
-      const costStart = new Date(cost.startDate);
-      // For costs without endDate: use the end of selected range (or now if no range)
-      // This allows annual costs to continue into future periods as long as isActive
-      const rangeEnd = hasRange ? new Date(dateRange.to!) : nowLocal;
-      const costEnd = cost.endDate ? new Date(cost.endDate) : rangeEnd;
-
-      // Validate dates
-      if (isNaN(costStart.getTime())) {
-        console.warn(`⚠️ Skipping fixed cost "${cost.name}" due to invalid startDate: ${cost.startDate}`);
-        return total;
-      }
-
-      // Helper: compute overlap-inclusive days between two date spans
-      const overlapDays = (fromA: Date, toA: Date, fromB: Date, toB: Date) => {
-        const start = new Date(Math.max(fromA.getTime(), fromB.getTime()));
-        const end = new Date(Math.min(toA.getTime(), toB.getTime()));
-        if (end < start) return 0;
-        return Math.floor((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-      };
-
-      // Frequency handling
-      if (cost.frequency === 'once') {
-        if (hasRange) {
-          const fromDate = new Date(dateRange.from!);
-          const toDate = new Date(dateRange.to!);
-
-          // DAILY PRORATION: If endDate is defined, divide amount by period days
-          if (cost.endDate) {
-            const costEndDate = new Date(cost.endDate);
-            const costTotalDays = Math.ceil((costEndDate.getTime() - costStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-            const dailyRate = cost.amount / costTotalDays;
-
-            // Calculate overlap between cost period and selected range
-            const days = overlapDays(fromDate, toDate, costStart, costEndDate);
-            if (days <= 0) return total;
-
-            const costAmount = dailyRate * days;
-            console.log(`💰 Fixed cost (once, daily prorate) "${cost.name}": ${costAmount} (${days}/${costTotalDays} days)`);
-            return total + costAmount;
-          } else {
-            // No endDate: full amount if startDate is in range
-            const costAmount = (costStart >= fromDate && costStart <= toDate) ? cost.amount : 0;
-            if (costAmount > 0) {
-              console.log(`💰 Fixed cost (once) "${cost.name}": ${costAmount}`);
-            }
-            return total + costAmount;
-          }
-        }
-        // all-time: include full amount
-        console.log(`💰 Fixed cost (once, all-time) "${cost.name}": ${cost.amount}`);
-        return total + cost.amount;
-      }
-
-      // Daily rates
-      const dailyRate = cost.frequency === 'weekly'
-        ? (cost.amount / 7)
-        : cost.frequency === 'monthly'
-          ? (cost.amount / 30.44)
-          : (cost.amount / 365.25); // yearly
-
-      if (hasRange) {
-        // Overlap between selected range and cost active window
-        const fromDate = new Date(dateRange.from!);
-        const toDate = new Date(dateRange.to!);
-        const days = overlapDays(fromDate, toDate, costStart, costEnd);
-        if (days <= 0) return total;
-        const costAmount = dailyRate * days;
-        console.log(`💰 Fixed cost (${cost.frequency}) "${cost.name}": ${costAmount} (${days} days at ${dailyRate.toFixed(2)}/day)`);
-        return total + costAmount;
-      }
-
-      // All-time: sum over the cost's active window
-      const days = overlapDays(costStart, costEnd, costStart, costEnd);
-      if (days <= 0) return total;
-      const costAmount = dailyRate * days;
-      console.log(`💰 Fixed cost (${cost.frequency}, all-time) "${cost.name}": ${costAmount} (${days} days at ${dailyRate.toFixed(2)}/day)`);
-      return total + costAmount;
-    }, 0);
-
-    console.log(`💰 Total fixed costs: ${result}`);
-    return result;
-  };
-
-  const fixedCosts = calculateFixedCosts();
+  // Fixed costs for the selected date range (unified calendar-exact calculator)
+  const fixedCosts = calculateFixedCostsBreakdown(appData?.fixedCosts || [], dateRange).total;
   const costs = collaboratorCosts + fixedCosts;
 
   // Profit = Revenue - Total Costs (collaborator + fixed)
@@ -916,112 +822,19 @@ export function calculateAdditionalTaskDetails(appData: AppData, dateRange: { fr
  * Calculate fixed cost details for the dialog
  */
 export function calculateFixedCostDetails(appData: AppData, dateRange: { from?: Date; to?: Date }) {
-  const fixedCostItems: Array<{
-    id: string;
-    name: string;
-    amount: number;
-    frequency: string;
-    type: 'fixed-cost';
-    startDate?: string;
-    endDate?: string;
-  }> = [];
-
-  if (!appData?.fixedCosts || appData.fixedCosts.length === 0) {
-    return { fixedCostItems, totalFixedCosts: 0 };
-  }
-
-  // Use the same date range logic as the financial summary
-  let rangeFromDate: Date, rangeToDate: Date;
-
-  if (dateRange?.from && dateRange?.to) {
-    rangeFromDate = new Date(dateRange.from);
-    rangeToDate = new Date(dateRange.to);
-  } else {
-    // Default to current month if no date range selected
-    const now = new Date();
-    rangeFromDate = new Date(now.getFullYear(), now.getMonth(), 1);
-    rangeToDate = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-  }
-
-  // Calculate exact number of days in the selected range (inclusive)
-  const rangeDays = Math.ceil((rangeToDate.getTime() - rangeFromDate.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-
-  let totalFixedCosts = 0;
-
-  appData.fixedCosts.forEach(cost => {
-    if (!cost.isActive) return;
-
-    const startDate = new Date(cost.startDate);
-    const endDate = cost.endDate ? new Date(cost.endDate) : null;
-
-    // Check if cost applies to the selected range
-    if (startDate > rangeToDate || (endDate && endDate < rangeFromDate)) {
-      return;
-    }
-
-    // Helper: compute overlap-inclusive days
-    const overlapDays = (fromA: Date, toA: Date, fromB: Date, toB: Date) => {
-      const start = new Date(Math.max(fromA.getTime(), fromB.getTime()));
-      const end = new Date(Math.min(toA.getTime(), toB.getTime()));
-      if (end < start) return 0;
-      return Math.floor((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-    };
-
-    // Determine effective end date - use rangeToDate for costs without endDate
-    // This allows annual costs to continue into future periods as long as isActive
-    const effectiveEndDate = endDate || rangeToDate;
-    const overlap = overlapDays(rangeFromDate, rangeToDate, startDate, effectiveEndDate);
-    if (overlap <= 0) return;
-
-    // Calculate daily rate and total for this range
-    let dailyRate = 0;
-    let costForRange = 0;
-
-    switch (cost.frequency) {
-      case 'once':
-        // DAILY PRORATION: If endDate is defined, divide amount by period days
-        if (endDate) {
-          const costTotalDays = Math.ceil((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-          dailyRate = cost.amount / costTotalDays;
-          costForRange = dailyRate * overlap;
-        } else {
-          // No endDate: full amount if startDate is in range
-          if (startDate >= rangeFromDate && startDate <= rangeToDate) {
-            costForRange = cost.amount;
-          }
-        }
-        break;
-      case 'weekly':
-        dailyRate = cost.amount / 7;
-        costForRange = dailyRate * overlap;
-        break;
-      case 'monthly':
-        dailyRate = cost.amount / 30.44;
-        costForRange = dailyRate * overlap;
-        break;
-      case 'yearly':
-        dailyRate = cost.amount / 365.25;
-        costForRange = dailyRate * overlap;
-        break;
-    }
-
-    if (costForRange > 0) {
-      totalFixedCosts += costForRange;
-      fixedCostItems.push({
-        id: cost.id,
-        name: cost.name,
-        amount: costForRange,
-        frequency: cost.frequency,
-        type: 'fixed-cost',
-        startDate: cost.startDate,
-        endDate: cost.endDate
-      });
-    }
-  });
+  const { items, total } = calculateFixedCostsBreakdown(appData?.fixedCosts || [], dateRange);
 
   return {
-    fixedCostItems: fixedCostItems.sort((a, b) => b.amount - a.amount),
-    totalFixedCosts
+    fixedCostItems: items.map((item) => ({
+      id: item.id,
+      name: item.name,
+      amount: item.amount,
+      frequency: item.frequency,
+      type: 'fixed-cost' as const,
+      startDate: item.startDate,
+      endDate: item.endDate,
+    })),
+    totalFixedCosts: total,
   };
 }
 
@@ -1147,121 +960,14 @@ export function calculateMonthlyFinancials(appData: AppData, dateRange: { from?:
 
   // 2b. (removed) General Expenses
 
-  // 2c. Fixed Costs
-  // For fixed costs, if no range is provided, compute across each cost's active months
-  const start = useAllTime ? undefined : new Date(dateRange.from!);
-  const end = useAllTime ? undefined : new Date(dateRange.to!);
-
-  const addMonthlyCost = (year: number, monthIndex: number, amount: number) => {
-    const monthKey = `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
-    ensureMonth(monthKey);
-    monthlyMap.get(monthKey)!.costs += amount;
-  };
-
-  if (!useAllTime && start && end) {
-    let current = new Date(start);
-    current.setDate(1);
-    while (current <= end) {
-      const monthKey = `${current.getFullYear()}-${String(current.getMonth() + 1).padStart(2, '0')}`;
+  // 2c. Fixed Costs (unified calendar-exact calculator)
+  const monthlyFixedMap = calculateMonthlyFixedCostsMap(appData.fixedCosts || [], dateRange);
+  monthlyFixedMap.forEach((amount, monthKey) => {
+    if (amount > 0) {
       ensureMonth(monthKey);
-      const daysInMonth = new Date(current.getFullYear(), current.getMonth() + 1, 0).getDate();
-      const monthStart = new Date(current.getFullYear(), current.getMonth(), 1);
-      monthStart.setHours(0, 0, 0, 0);
-      const monthEnd = new Date(current.getFullYear(), current.getMonth(), daysInMonth);
-      monthEnd.setHours(23, 59, 59, 999);
-
-      (appData.fixedCosts || []).forEach(cost => {
-        if (!cost.isActive) return;
-        const costStart = new Date(cost.startDate);
-        const costEnd = cost.endDate ? new Date(cost.endDate) : end;
-        // Check any overlap with selected range at all
-        if (costStart > end || (costEnd && costEnd < start)) return;
-
-        // Compute overlap between this month and the selected period and the cost active window
-        const overlapStart = new Date(Math.max(monthStart.getTime(), start.getTime(), costStart.getTime()));
-        const overlapEnd = new Date(Math.min(monthEnd.getTime(), end.getTime(), (costEnd ? costEnd.getTime() : end.getTime())));
-        if (overlapEnd < overlapStart) return;
-
-        let monthlyCost = 0;
-        switch (cost.frequency) {
-          case 'once': {
-            // Count only if the one-time date falls inside both the selected range and this month
-            if (costStart >= overlapStart && costStart <= overlapEnd) {
-              monthlyCost = cost.amount;
-            }
-            break;
-          }
-          case 'weekly': {
-            const overlapDays = Math.floor((overlapEnd.getTime() - overlapStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-            const dailyRate = cost.amount / 7;
-            monthlyCost = dailyRate * overlapDays;
-            break;
-          }
-          case 'monthly': {
-            const overlapDays = Math.floor((overlapEnd.getTime() - overlapStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-            const dailyRate = cost.amount / 30.44;
-            monthlyCost = dailyRate * overlapDays;
-            break;
-          }
-          case 'yearly': {
-            const overlapDays = Math.floor((overlapEnd.getTime() - overlapStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-            const dailyRate = cost.amount / 365.25;
-            monthlyCost = dailyRate * overlapDays;
-            break;
-          }
-        }
-        if (monthlyCost > 0) {
-          monthlyMap.get(monthKey)!.costs += monthlyCost;
-        }
-      });
-
-      current.setMonth(current.getMonth() + 1);
+      monthlyMap.get(monthKey)!.costs += amount;
     }
-  } else {
-    // All-time: iterate months but use exact overlap with each cost's active window
-    (appData.fixedCosts || []).forEach(cost => {
-      if (!cost.isActive) return;
-      const costStart = new Date(cost.startDate);
-      const costEnd = cost.endDate ? new Date(cost.endDate) : new Date();
-      const iter = new Date(costStart);
-      iter.setDate(1);
-      while (iter <= costEnd) {
-        const year = iter.getFullYear();
-        const month = iter.getMonth();
-        const monthStart = new Date(year, month, 1);
-        const monthEnd = new Date(year, month + 1, 0);
-        const overlapStart = new Date(Math.max(monthStart.getTime(), costStart.getTime()));
-        const overlapEnd = new Date(Math.min(monthEnd.getTime(), costEnd.getTime()));
-        if (overlapEnd >= overlapStart) {
-          let monthlyCost = 0;
-          switch (cost.frequency) {
-            case 'once':
-              if (costStart.getFullYear() === year && costStart.getMonth() === month) {
-                monthlyCost = cost.amount;
-              }
-              break;
-            case 'weekly': {
-              const days = Math.floor((overlapEnd.getTime() - overlapStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-              monthlyCost = (cost.amount / 7) * days;
-              break;
-            }
-            case 'monthly': {
-              const days = Math.floor((overlapEnd.getTime() - overlapStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-              monthlyCost = (cost.amount / 30.44) * days;
-              break;
-            }
-            case 'yearly': {
-              const days = Math.floor((overlapEnd.getTime() - overlapStart.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-              monthlyCost = (cost.amount / 365.25) * days;
-              break;
-            }
-          }
-          addMonthlyCost(year, month, monthlyCost);
-        }
-        iter.setMonth(iter.getMonth() + 1);
-      }
-    });
-  }
+  });
 
 
   // 3. Finalize and Sort

@@ -1,140 +1,93 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { ModelFallbackManager, GeminiModel } from '@/ai/utils/gemini-models';
-import { cookies } from 'next/headers';
-import { createServerClient, type CookieOptions } from '@supabase/ssr';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
-
-// Lazy-load admin client to prevent build-time failures
-let supabaseAdminInstance: SupabaseClient | null = null;
-
-function getSupabaseAdmin(): SupabaseClient {
-  if (!supabaseAdminInstance) {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (!url || !key) {
-      throw new Error('Supabase env missing for admin client');
-    }
-
-    supabaseAdminInstance = createClient(url, key, {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-      }
-    });
-  }
-  return supabaseAdminInstance;
-}
+import { requireSession, getSession, SessionError, SessionUser } from '../../../../lib/server/session';
+import { query } from '../../../../lib/server/d1';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
+// Default daily quota per user (can be configured via environment variable)
+const DEFAULT_DAILY_QUOTA = 100;
+
 export async function POST(req: NextRequest) {
   try {
-    // 1. Authenticate User (Secure)
-    const cookieStore = await cookies();
-    let user = null;
-    let authErrorDetails = '';
-
-    // A. Try Standard Supabase SSR (Cookies)
-    const supabaseUser = createServerClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-      {
-        cookies: {
-          getAll() { return cookieStore.getAll() },
-          setAll(cookiesToSet) { /* Cookies are handled by Middleware usually */ }
-        }
-      }
-    );
-    const { data: { user: cookieUser }, error: cookieError } = await supabaseUser.auth.getUser();
-
-    if (cookieUser) {
-      user = cookieUser;
-    } else {
-      authErrorDetails += `Cookie Auth failed (${cookieError?.message}). `;
-
-      // B. Try Authorization Header (Bearer Token)
+    // 1. Authenticate Caller via Zero-Trust requireSession
+    let user: SessionUser | null = null;
+    try {
+      user = await requireSession(req);
+    } catch (authErr: any) {
+      // Support valid Authorization: Bearer <token> fallback for CLI/script tooling
       const authHeader = req.headers.get('authorization');
       if (authHeader?.startsWith('Bearer ')) {
-        const token = authHeader.split(' ')[1];
-        const { data: { user: headerUser }, error: headerError } = await supabaseUser.auth.getUser(token);
-        if (headerUser) {
-          user = headerUser;
-        } else {
-          authErrorDetails += `Header Auth failed (${headerError?.message}). `;
+        const bearerToken = authHeader.slice(7).trim();
+        if (bearerToken.length >= 32 && bearerToken !== 'session-cookie-active') {
+          user = await getSession(bearerToken);
         }
+      }
+
+      if (!user) {
+        const statusCode = authErr instanceof SessionError ? authErr.statusCode : 401;
+        const errorMessage = authErr?.message || 'Unauthorized: Please sign in to use AI features.';
+        return NextResponse.json({ error: errorMessage }, { status: statusCode });
       }
     }
 
-    if (!user) {
-      // Debug log (server-side)
-      console.warn(`[AI Proxy] Auth Failed. ${authErrorDetails}`);
-      // return 401
-      return NextResponse.json(
-        { error: `Unauthorized: Please sign in to use AI features. Details: ${authErrorDetails}` },
-        { status: 401 }
-      );
-    }
+    // 2. Daily Quota Check against Cloudflare D1 ai_usage_logs
+    const dailyLimit = parseInt(process.env.AI_DAILY_QUOTA || String(DEFAULT_DAILY_QUOTA), 10);
+    const isDevelopment = process.env.NODE_ENV === 'development';
+    const bypassQuota = isDevelopment && process.env.ENFORCE_DEV_AI_QUOTA !== 'true';
 
-    // 2. Check Daily Quota (12 Requests/Day) - Enforce only in Production
-    // In development mode, we ignore the limit to allow testing.
-    if (process.env.NODE_ENV !== 'development') {
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
+    if (!bypassQuota) {
+      try {
+        const quotaRows = await query<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM ai_usage_logs 
+           WHERE user_id = ? AND created_at >= date('now', 'start of day')`,
+          [user.userId]
+        );
 
-      // Efficiently count usage for today
-      const { count, error: quotaError } = await getSupabaseAdmin()
-        .from('ai_usage_logs')
-        .select('*', { count: 'exact', head: true })
-        .eq('user_id', user.id)
-        .gte('created_at', startOfDay.toISOString());
-
-      if (quotaError) {
-        console.error('Quota check failed:', quotaError);
-        // Fail open (allow request) but log error to finding bugs
-      } else {
-        const DAILY_LIMIT = 12; // Validated safe for 1500 RPD
-        if (count !== null && count >= DAILY_LIMIT) {
+        const todayUsageCount = quotaRows[0]?.count ?? 0;
+        if (todayUsageCount >= dailyLimit) {
           return NextResponse.json(
-            {
-              error: 'Hạn mức AI trong ngày đã hết (12/12). Vui lòng quay lại vào ngày mai hoặc nâng cấp gói.'
-            },
+            { error: 'Daily AI usage quota exceeded. Please try again tomorrow.' },
             { status: 429 }
           );
         }
+      } catch (dbErr: any) {
+        console.error('[AI Proxy] Quota check database error:', dbErr?.message || dbErr);
+        // Fail-safe: In production continue with warning or fail closed if required
       }
     } else {
-      console.log('🚧 Dev Mode: Skipping Daily Quota Limit check');
+      console.log('🚧 Dev Mode: Skipping Daily AI Quota Limit check');
     }
 
-    // 3. Process Request
-    const { messages, model: requestedModel } = await req.json();
-    const apiKey = process.env.GOOGLE_GENAI_API_KEY;
+    // 3. Parse Request Payload
+    const body = await req.json();
+    const { messages, model: requestedModel } = body;
 
+    if (!messages || !Array.isArray(messages) || messages.length === 0) {
+      return NextResponse.json({ error: 'Invalid request: messages array is required' }, { status: 400 });
+    }
+
+    const apiKey = process.env.GOOGLE_GENAI_API_KEY;
     if (!apiKey) {
       return NextResponse.json({ error: 'Server API key not configured' }, { status: 500 });
     }
 
-    // Priority Model Chain: 2.5 Flash (Production) -> 2.5 Flash Lite -> 1.5 Models
-    const models = [
+    // Priority Model Chain: Gemini 2.5 Flash -> 2.5 Flash Lite -> 1.5 Flash -> 2.0 Flash Exp
+    const candidateModels = [
       requestedModel,
-      'gemini-2.5-flash',     // Primary (High Performance/Cost)
-      'gemini-2.5-flash-lite', // Secondary (Low Cost)
-      'gemini-1.5-flash',     // Legacy Backup
-      'gemini-2.0-flash-exp', // Experimental Backup
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-1.5-flash',
+      'gemini-2.0-flash-exp',
     ].filter(Boolean) as string[];
 
-    // Deduplicate models
-    const uniqueModels = [...new Set(models)];
+    const uniqueModels = [...new Set(candidateModels)];
+    let lastError: { status: number; message: string } | null = null;
 
-    let lastError = null;
-
+    // 4. Execute AI Generation with Automatic Fallback
     for (const model of uniqueModels) {
       try {
-        console.log(`[AI Proxy] Trying model: ${model} for user ${user.email}`);
-
-        const res = await fetch(
+        const response = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
           {
             method: 'POST',
@@ -143,51 +96,54 @@ export async function POST(req: NextRequest) {
           }
         );
 
-        if (!res.ok) {
-          const txt = await res.text();
-          console.error(`[AI Proxy] Error using model ${model}: ${res.status} ${res.statusText}`);
+        if (!response.ok) {
+          const errorText = await response.text();
+          console.error(`[AI Proxy] Model ${model} returned HTTP ${response.status}:`, errorText);
 
-          if (res.status === 429) {
-            console.warn(`[AI Proxy] Rate limit 429 on ${model}. Warning user or retrying.`);
-            await new Promise(resolve => setTimeout(resolve, 2000));
+          if (response.status === 429) {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
           }
 
-          if (res.status === 404 || res.status === 400 || res.status === 429 || res.status >= 500) {
-            lastError = { status: res.status, message: txt };
+          if ([400, 404, 429, 500, 503].includes(response.status)) {
+            lastError = { status: response.status, message: errorText };
             continue;
           }
 
-          return new NextResponse(txt, { status: res.status });
+          return new NextResponse(errorText, { status: response.status });
         }
 
-        const data = await res.json();
+        const data = await response.json();
 
-        // 4. Log Success Usage
-        getSupabaseAdmin().from('ai_usage_logs').insert({
-          user_id: user.id,
-          model: model,
-          tokens_in: 0,
-          tokens_out: 0
-        }).then(({ error }) => {
-          if (error) console.error('Failed to log AI usage:', error);
+        // 5. Asynchronously Log Successful Usage to Cloudflare D1
+        const tokensIn = data.usageMetadata?.promptTokenCount || 0;
+        const tokensOut = data.usageMetadata?.candidatesTokenCount || 0;
+        const logId = crypto.randomUUID();
+
+        query(
+          `INSERT INTO ai_usage_logs (id, user_id, model, tokens_in, tokens_out, created_at)
+           VALUES (?, ?, ?, ?, ?, datetime('now'))`,
+          [logId, user.userId, model, tokensIn, tokensOut]
+        ).catch((logErr) => {
+          console.error('[AI Proxy] Failed to log AI usage to D1:', logErr?.message || logErr);
         });
 
         return NextResponse.json(data);
-
-      } catch (error: any) {
-        console.error(`[AI Proxy] Exception with model ${model}:`, error);
-        lastError = { status: 500, message: error.message };
+      } catch (modelErr: any) {
+        console.error(`[AI Proxy] Exception with model ${model}:`, modelErr?.message || modelErr);
+        lastError = { status: 500, message: modelErr?.message || 'Internal AI proxy error' };
         continue;
       }
     }
 
     return NextResponse.json(
-      { error: `All AI models failed. Last error: ${lastError?.message}` },
+      { error: `All AI models failed. Last error: ${lastError?.message || 'Unknown upstream failure'}` },
       { status: lastError?.status || 500 }
     );
-
-  } catch (error: any) {
-    console.error('[AI Proxy] Internal Error:', error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (err: any) {
+    console.error('[AI Proxy] Unhandled exception:', err);
+    return NextResponse.json(
+      { error: err?.message || 'Internal server error' },
+      { status: 500 }
+    );
   }
 }

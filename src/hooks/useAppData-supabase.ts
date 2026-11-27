@@ -70,8 +70,9 @@ export function useAppData() {
   const status = authLoading ? 'loading' : (isAuthenticated ? 'authenticated' : 'unauthenticated');
 
   const shouldLoadData = status === 'authenticated';
+  const userId = session?.user?.id;
 
-  const { data: appData, isLoading, error } = useQuery(['appData', session?.user?.id],
+  const { data: appData, isLoading, error } = useQuery(['appData', userId],
     async () => {
       // Allow loading for admin mode or authenticated users
       if (!shouldLoadData) {
@@ -113,9 +114,22 @@ export function useAppData() {
       enabled: shouldLoadData, // Run query when ready
     });
 
+  // Always keep refs to latest userId and loaded appData so callbacks never read stale closures
+  // or accidentally overwrite real D1 data with safeInitialAppData
+  const userIdRef = useRef<string | undefined>(userId);
+  userIdRef.current = userId;
+  const latestAppDataRef = useRef<AppData | undefined>(appData);
+  if (appData) {
+    latestAppDataRef.current = appData;
+  }
+
   const mutation = useMutation('updateAppData',
     async (updates: Partial<AppData>) => {
-      const currentData = queryClient.getQueryData<AppData>(['appData', session?.user?.id]) ?? safeInitialAppData;
+      const activeUserId = userIdRef.current;
+      const currentData =
+        queryClient.getQueryData<AppData>(['appData', activeUserId]) ??
+        latestAppDataRef.current ??
+        safeInitialAppData;
       const newData = { ...currentData, ...updates };
 
       try {
@@ -146,26 +160,33 @@ export function useAppData() {
     {
       // Optimistic update: immediately update cache before API call
       onMutate: async (updates) => {
+        const activeUserId = userIdRef.current;
         // Cancel any outgoing refetches to avoid overwriting optimistic update
-        await queryClient.cancelQueries(['appData', session?.user?.id]);
+        await queryClient.cancelQueries(['appData', activeUserId]);
 
         // Snapshot current data for rollback
-        const previousData = queryClient.getQueryData<AppData>(['appData', session?.user?.id]);
+        const previousData =
+          queryClient.getQueryData<AppData>(['appData', activeUserId]) ??
+          latestAppDataRef.current;
 
         // Optimistically update cache
         if (previousData) {
+          const nextData = parseDates({ ...previousData, ...updates });
+          latestAppDataRef.current = nextData;
           queryClient.setQueryData(
-            ['appData', session?.user?.id],
-            parseDates({ ...previousData, ...updates })
+            ['appData', activeUserId],
+            nextData
           );
         }
 
         return { previousData };
       },
       onError: (error: any, _updates, context) => {
+        const activeUserId = userIdRef.current;
         // Rollback to previous data on error
         if (context?.previousData) {
-          queryClient.setQueryData(['appData', session?.user?.id], context.previousData);
+          latestAppDataRef.current = context.previousData;
+          queryClient.setQueryData(['appData', activeUserId], context.previousData);
         }
         toast({
           title: "Data Sync Error",
@@ -182,7 +203,11 @@ export function useAppData() {
   }, [mutation]);
 
   const setAppData = useCallback((updater: (prev: AppData) => AppData) => {
-    const currentData = queryClient.getQueryData<AppData>(['appData', session?.user?.id]) ?? safeInitialAppData;
+    const activeUserId = userIdRef.current;
+    const currentData =
+      queryClient.getQueryData<AppData>(['appData', activeUserId]) ??
+      latestAppDataRef.current ??
+      safeInitialAppData;
     const newData = updater(currentData);
 
     // Compute diff: only send collections that actually changed (by reference)
@@ -196,14 +221,16 @@ export function useAppData() {
     if (Object.keys(diff).length > 0) {
       handleGenericUpdate(diff);
     }
-  }, [handleGenericUpdate, queryClient]);
+  }, [handleGenericUpdate, queryClient, userId]);
 
   const saveAppData = useCallback(async (updates: Partial<AppData>) => {
     try {
-      const currentData = queryClient.getQueryData<AppData>(['appData', session?.user?.id]) ?? safeInitialAppData;
+      const activeUserId = userIdRef.current;
+      const currentData =
+        queryClient.getQueryData<AppData>(['appData', activeUserId]) ??
+        latestAppDataRef.current ??
+        safeInitialAppData;
       const newData = { ...currentData, ...updates } as AppData;
-
-
 
       if (updates.clients || updates.tasks || updates.projects || updates.quotes) {
         await SupabaseDataService.saveAppData(newData, true, false);
@@ -214,21 +241,21 @@ export function useAppData() {
       }
 
       // Update local cache
-      queryClient.setQueryData(['appData', session?.user?.id], parseDates(newData));
-
-
+      const parsedNewData = parseDates(newData);
+      latestAppDataRef.current = parsedNewData;
+      queryClient.setQueryData(['appData', activeUserId], parsedNewData);
     } catch (error: any) {
       const errorMessage = error?.message || (typeof error === 'object' ? JSON.stringify(error) : String(error)) || 'Unknown error';
       console.error('❌ saveAppData error:', error, 'Message:', errorMessage);
       toast({ title: "Data Sync Error", description: errorMessage, variant: "destructive" });
       throw error;
     }
-  }, [queryClient, toast]);
+  }, [queryClient, toast, userId]);
 
   // Restore from backup - clears existing data and remaps IDs
   const restoreAppData = useCallback(async (backupData: AppData) => {
     try {
-      const isAdminLocalMode = false;
+      const activeUserId = userIdRef.current;
 
       console.log('📦 restoreAppData called - will clear and remap IDs');
 
@@ -236,7 +263,9 @@ export function useAppData() {
       await SupabaseDataService.saveAppData(backupData, true, true);
 
       // Update local cache
-      queryClient.setQueryData(['appData', session?.user?.id], parseDates(backupData));
+      const parsedBackup = parseDates(backupData);
+      latestAppDataRef.current = parsedBackup;
+      queryClient.setQueryData(['appData', activeUserId], parsedBackup);
 
       console.log('✅ Backup restored successfully');
     } catch (error: any) {
@@ -245,7 +274,7 @@ export function useAppData() {
       toast({ title: "Restore Error", description: errorMessage, variant: "destructive" });
       throw error;
     }
-  }, [queryClient, toast]);
+  }, [queryClient, toast, userId]);
 
   // Helper to index new tasks (for create operations) - now uses server-side AI
   const indexNewTasks = useCallback((newTasks: Task[]) => {
@@ -290,12 +319,12 @@ export function useAppData() {
     if (isLoading) return;
 
     const unsubscribe = SupabaseDataService.subscribeToChanges(() => {
-      // Refetch data when changes occur
-      queryClient.invalidateQueries(['appData', session?.user?.id]);
+      // Refetch data when changes occur in other tabs
+      queryClient.invalidateQueries(['appData', userIdRef.current]);
     });
 
     return unsubscribe;
-  }, [isLoading, queryClient]); // Remove appData from dependencies
+  }, [isLoading, queryClient, userId]); // Remove appData from dependencies
 
   // Auto-index tasks that don't yet have a stored vector (runs once when data loads)
   const hasAutoIndexedRef = useRef(false);
