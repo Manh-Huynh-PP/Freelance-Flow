@@ -315,29 +315,33 @@ export const PDFTimeline: React.FC<Props> = ({
                 const byName = milestones.find((m) => !used.has(m.id) && m.name === itemName);
                 if (byName) return byName;
             }
-            const any = milestones.find((m) => !used.has(m.id));
-            return any || null;
+            return null;
         };
 
         if (quote?.sections && quote.sections.length > 0) {
             quote.sections.forEach((section, sIdx) => {
                 const sectionId = section.id || `section-${sIdx}`;
-                rows.push({
-                    type: "section",
-                    id: String(sectionId),
-                    name: section.name || `Section ${sIdx + 1}`,
-                });
                 const items = section.items || [];
+                const sectionEntries: Row[] = [];
                 items.forEach((item: any, iIdx: number) => {
                     const ms = findMilestoneForItem(sIdx, iIdx, item?.description);
-                    if (ms) used.add(ms.id);
-                    rows.push({
+                    if (!ms) return;
+                    used.add(ms.id);
+                    sectionEntries.push({
                         type: "milestone",
                         id: `${sectionId}-item-${iIdx}`,
-                        name: item?.description || ms?.name || `Item ${iIdx + 1}`,
-                        milestone: ms || null,
+                        name: item?.description || ms.name || `Item ${iIdx + 1}`,
+                        milestone: ms,
                     });
                 });
+                if (sectionEntries.length > 0) {
+                    rows.push({
+                        type: "section",
+                        id: String(sectionId),
+                        name: section.name || `Section ${sIdx + 1}`,
+                    });
+                    rows.push(...sectionEntries);
+                }
             });
         } else {
             milestones.forEach((m, idx) => {
@@ -378,9 +382,18 @@ export const PDFTimeline: React.FC<Props> = ({
     }
 
     const timelineWidth = totalDays * dynamicDayWidth;
-    // Dynamic page width to fit all timeline content with proper margins
+    // Dynamic page width & height so long Gantt schedules stay on 1 unbroken landscape page
     const pageWidth = Math.max(842, SIDEBAR_WIDTH + timelineWidth + 60); // 842 = A4 landscape width, +60 for margins
-    const pageHeight = 595; // A4 landscape height
+    const sectionRowCount = rows.filter((r) => r.type === "section").length;
+    const milestoneRowCount = rows.filter((r) => r.type === "milestone").length;
+    const estimatedHeight =
+        HEADER_HEIGHT +
+        40 +
+        DATE_ROW_HEIGHT +
+        sectionRowCount * (SECTION_ROW_HEIGHT + 12) +
+        milestoneRowCount * (ROW_HEIGHT + 2) +
+        70;
+    const pageHeight = Math.max(595, estimatedHeight);
 
     // Dynamic font size for date headers based on DAY_WIDTH
     const dateFontSize = Math.max(5, Math.min(7, dynamicDayWidth * 0.4));
